@@ -1,0 +1,41 @@
+{
+ "name": "facility",
+ "entities": {
+  "equipment": {
+   "key": "asset_tag",
+   "fields": {
+    "asset_tag": {"type": "id", "required": true, "about": "The owner's own unique identifier for the item, the one its work orders refer to. Not a database row number if a better identifier exists."},
+    "description": {"type": "text", "about": "Short text naming the item."},
+    "category": {"type": "text", "about": "Kind of equipment."},
+    "manufacturer": {"type": "text", "about": "Company that made the item."},
+    "model": {"type": "text", "about": "Manufacturer's model name or number."},
+    "serial_number": {"type": "id", "about": "Manufacturer's serial number."},
+    "department": {"type": "text", "about": "Department that owns or is responsible for the item."},
+    "site": {"type": "text", "about": "Building, facility or street address where the item is."},
+    "room": {"type": "text", "about": "Room or position inside the site."},
+    "install_date": {"type": "date", "not_future": true, "about": "When the item was installed or put into service. Not the year it was manufactured."},
+    "purchase_cost": {"type": "money", "wrong_units": ["cad", "aud", "nzd", "eur", "euro", "euros", "gbp", "pounds", "mxn", "chf", "jpy", "inr", "cents", "000", "000s", "thousand", "thousands", "million", "millions", "mm", "k"], "right_units": ["usd"], "about": "Original price paid. Not replacement cost or salvage value."},
+    "pm_interval_months": {"type": "int", "min": 1, "max": 120, "wrong_units": ["hours", "hrs", "day", "days", "week", "weeks", "wk", "wks", "quarter", "quarters", "year", "years", "yr", "yrs"], "right_units": ["month", "months", "mo", "mos"], "about": "Months between preventive maintenance visits."},
+    "last_pm_date": {"type": "date", "not_future": true, "about": "When preventive maintenance was last done. Not when it is next due."},
+    "status": {"type": "enum", "values": ["active", "out_of_service", "retired"], "about": "Whether the item is in use."}
+   }
+  },
+  "work_orders": {
+   "key": "wo_number",
+   "fields": {
+    "wo_number": {"type": "id", "required": true, "about": "Identifier that is unique across all work orders. Not a number that restarts each year or at each location."},
+    "asset_tag": {"type": "id", "ref": "equipment.asset_tag", "about": "Identifier of the item the work was done on."},
+    "description": {"type": "text", "about": "What was wrong or what was done."},
+    "work_type": {"type": "enum", "values": ["repair", "preventive", "inspection", "other"], "about": "Kind of work."},
+    "priority": {"type": "enum", "values": ["emergency", "high", "normal", "low"], "about": "How urgent the work is."},
+    "status": {"type": "enum", "values": ["open", "in_progress", "completed", "cancelled"], "about": "Where the work order stands."},
+    "opened_at": {"type": "date", "required": true, "not_future": true, "about": "When the work order was created or requested."},
+    "completed_at": {"type": "date", "not_future": true, "not_before": "opened_at", "about": "When the work was finished. Not a due or projected date."},
+    "technician": {"type": "text", "about": "Person or crew who did the work. Not the person who asked for it."},
+    "labor_hours": {"type": "number", "min": 0, "max": 2000, "wrong_units": ["sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes", "day", "days"], "right_units": ["hour", "hours", "hr", "hrs"], "about": "Hours of labor worked. Not downtime, delay or an estimate."},
+    "total_cost": {"type": "money", "wrong_units": ["cad", "aud", "nzd", "eur", "euro", "euros", "gbp", "pounds", "mxn", "chf", "jpy", "inr", "cents", "000", "000s", "thousand", "thousands", "million", "millions", "mm", "k"], "right_units": ["usd"], "about": "Full cost of the work order. Not only labor or only parts."},
+    "site": {"type": "text", "about": "Building, facility, street or address where the work was done."}
+   }
+  }
+ }
+}
