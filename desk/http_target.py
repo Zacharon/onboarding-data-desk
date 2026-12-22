@@ -14,7 +14,7 @@ import sqlite3
 import ssl
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -194,7 +194,7 @@ class HttpTarget:
         if not self.recording:
             return
         self.con.execute("INSERT INTO requests(project_id,run,outcome,try,ms,wait) VALUES(?,?,?,?,?,?)", (pid, self.run, outcome, tries, ms, wait))
-        line = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "project": pid, "run": self.run, "call": call, "entity": entity,
+        line = {"at": datetime.now(UTC).isoformat(timespec="milliseconds"), "project": pid, "run": self.run, "call": call, "entity": entity,
                 "key": key, "try": tries, "status": status, "outcome": outcome, "ms": ms, "wait_s": round(wait, 2)}
         if outcome == "ok" and isinstance(answer.get("results"), list):
             for r in answer["results"]:
@@ -240,13 +240,13 @@ class HttpTarget:
         def go():
             if not self.con.execute("DELETE FROM outbox WHERE key=?", (key,)).rowcount:
                 return  # another worker already recorded this answer
-            for op, r in zip(ops, results):
+            for op, r in zip(ops, results, strict=True):
                 if r["status"] in ("created", "updated"):
                     self._own(pid, entity, op["external_id"], r["id"], chunk)
                 elif r["status"] == "deleted":
                     self.con.execute("DELETE FROM ledger WHERE project_id=? AND entity=? AND vendor_id=?", (pid, entity, r["id"]))
         self._tx(go)
-        return list(zip(ops, results))
+        return list(zip(ops, results, strict=True))
 
     def _own(self, pid, entity, key, vendor_id, chunk, stale=0):
         self.con.execute("INSERT INTO ledger VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET chunk=excluded.chunk,stale=excluded.stale", (pid, entity, key, vendor_id, chunk, stale))
@@ -431,7 +431,7 @@ def _outcome(status):
 
 
 def _told_to_wait(until):
-    return Unavailable(f"the new system asked us to wait until {datetime.fromtimestamp(until, timezone.utc):%Y-%m-%d %H:%M} UTC, so nothing is sent before then", until)
+    return Unavailable(f"the new system asked us to wait until {datetime.fromtimestamp(until, UTC):%Y-%m-%d %H:%M} UTC, so nothing is sent before then", until)
 
 
 def _word(x):

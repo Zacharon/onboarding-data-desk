@@ -105,7 +105,7 @@ def suggest_by_rules(fields, columns, as_of=date(2100, 1, 1)):
                 if ok is None or ok >= 0.5:
                     scored.append((best, f, c["name"]))
     out, used = {f: None for f in fields}, set()
-    for s, f, c in sorted(scored, key=lambda t: (-t[0], t[1], t[2])):
+    for _, f, c in sorted(scored, key=lambda t: (-t[0], t[1], t[2])):
         if out[f] is None and c not in used:
             out[f] = c
             used.add(c)

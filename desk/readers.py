@@ -148,7 +148,7 @@ def read_file(path):
     if len(set(header)) != len(header):
         dupes = sorted({n for n in header if header.count(n) > 1})
         raise BadFile(f"two columns share a name: {', '.join(dupes)}")
-    for first, last, where in merged:
+    for _, last, where in merged:
         if last >= h + 1:
             raise BadFile(f"cells {where} are merged, so it isn't clear which rows the value belongs to; unmerge them and fill the value in")
     hidden_data = [r for r in sorted(hidden) if r > h + 1 and r <= len(rows) and _filled(rows[r - 1])]
@@ -163,7 +163,7 @@ def read_file(path):
             raise BadFile(f"row {n} has more cells than the header")
         if kind != ".xlsx" and len(r) < len(header):
             raise BadFile(f"row {n} has {len(r)} cells but the header has {len(header)}; look for a line break inside a cell, or a note at the end of the file")
-        out.append((n, dict(zip(header, list(r) + [""] * (len(header) - len(r))))))
+        out.append((n, dict(zip(header, list(r) + [""] * (len(header) - len(r)), strict=False))))
     return header, out, [" ".join(" ".join(map(str, r)).split()) for r in rows[:h] if _filled(r)]
 
 

@@ -123,7 +123,7 @@ def make(name, n_eq, n_wo, seed):
                 cells[col] = w.text(v)
         return cells, clear
 
-    ecol, wcol = dict(zip(E, h["eq"])), dict(zip(W, h["wo"]))
+    ecol, wcol = dict(zip(E, h["eq"], strict=True)), dict(zip(W, h["wo"], strict=True))
     erows, wrows, held_tags = [], [], set()
 
     def put(rows, cells, expect, why, values=None):

@@ -97,7 +97,7 @@ class LateWorker(Http):
     def test_undo_waits_until_an_old_write_is_settled(self):
         t = self.d.target
         with mock.patch.object(HttpTarget, "tries", 1):
-            for fault, end in (("error_before_commit", "/batch"), ("error_before_commit", "/lookup")):
+            for end in ("/batch", "/lookup"):
                 self.vendor.next = ["error_before_commit"]
                 if not self.outbox():
                     with self.assertRaises(Unavailable):

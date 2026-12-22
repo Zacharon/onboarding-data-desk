@@ -290,7 +290,7 @@ class Rules(Base):
         rows = [[f"T{i}", "x", "", "", "?x" if i in (0, 399) else ""] for i in range(400)]
         self.ready(rows)
         self.load()
-        for n, tag in ((2, "T399"), (401, "T0")):
+        for n in (2, 401):
             self.d.decide(ANN, "H", "equipment", [n], "status", "blank", "r")
         self.load()
         self.d.con.executemany("INSERT INTO decisions(file_id,row_no,field,col,action,value,reason,by,at) VALUES(1,?,'asset_tag','Tag','set',?,'swap','Ann','')", [(2, "T399"), (401, "T0")])
@@ -720,6 +720,7 @@ class OutsideReviewFixes(Base):
 
     def test_merged_header_and_hidden_excel_rows_are_refused(self):
         import openpyxl
+
         from desk.readers import BadFile, read_file
         wb = openpyxl.Workbook()
         ws = wb.active
