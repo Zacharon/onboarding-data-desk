@@ -168,6 +168,30 @@ class ExactReport(Http):
             self.assertFalse(chaos.same({"a": 1, "b": None}, have), have)
 
 
+class SigningOff(test_desk.Base):
+    def test_a_repair_queued_after_the_report_was_read_stops_the_signature(self):
+        for finish in (False, True):
+            with self.subTest(finished=finish):
+                name = f"H{finish}"
+                self.ready([["A", "Pump", "", "", ""]], [["W", "A", "2025-01-05", "", "Open"]], name=name)
+                self.load(name)
+                real, digest = self.d.report, self.d.report(name)["digest"]
+
+                def report(project):
+                    out, other = real(project), Desk(self.d.folder)
+                    other.start_load(BOT, name, again=True)
+                    if finish:
+                        worker.work(self.d.folder)
+                    other.close()
+                    return out
+                with mock.patch.object(self.d, "report", report), self.assertRaises(Refused):
+                    self.d.sign_off(ANN, name, digest)
+                self.assertEqual(self.d._all("SELECT * FROM signoffs"), [])
+                worker.work(self.d.folder)
+                self.d.sign_off(ANN, name, self.d.report(name)["digest"])
+                self.d.con.execute("DELETE FROM signoffs")
+
+
 class VendorWords(Http):
     def test_a_token_that_looks_like_a_code_is_never_kept(self):
         token = "madeupfortests"

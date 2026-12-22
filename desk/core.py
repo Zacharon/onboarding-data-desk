@@ -670,13 +670,25 @@ class Desk:
 
     def sign_off(self, actor, project, digest):
         self._person(actor)
-        p, r = self.project(project), self.report(project)
+        p = self.project(project)
+        before = self._state(p)
+        r = self.report(project)
         if r["digest"] != digest:
             raise Refused("the report changed since you opened it; read it again")
         if not r["go"]:
             raise Refused("some checks still fail")
-        self.con.execute("INSERT INTO signoffs VALUES(?,?,?,?)", (p["id"], digest, actor.name, _now()))
-        self._log(p["id"], actor, "signed off", digest)
+
+        def go():
+            if self._state(p) != before:
+                raise Refused("the project changed while the report was being checked; read it again")
+            self.con.execute("INSERT INTO signoffs VALUES(?,?,?,?)", (p["id"], digest, actor.name, _now()))
+            self._log(p["id"], actor, "signed off", digest)
+        self._tx(go)
+
+    def _state(self, p):
+        """Everything on this side that a report depends on: decisions, mappings, and each step's state."""
+        steps = [tuple(j) for j in self.con.execute("SELECT id,state,token FROM jobs WHERE project_id=? ORDER BY id", (p["id"],))]
+        return _digest([self._version(p), [(self.latest(f["id"]) or {}).get("digest") for f in self.files(p)], steps])
 
     def _undo(self, job, before_finish):
         p = self._one("SELECT * FROM projects WHERE id=?", job["project_id"])
