@@ -47,11 +47,11 @@ Open the link it prints. Then:
 3. Load, answer the questions about held rows, and load again.
 4. Read the go-live report. You can sign off once every check passes.
 
-The link gives access to the app, so keep it private, and use a computer you trust. Scripts and agents can prepare a load (`python -m desk --help`), but only the web page can approve, decide, undo and sign off.
+Keep the link private, because it gives access to the app. Scripts and agents can prepare a load (`python -m desk --help`), but only the web page can approve, decide, undo and sign off.
 
 ## Load into an API
 
-By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected. This repository has [a stand-in](standin/) that fails the way real APIs do, so the hard parts can be tried and tested:
+By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected. [A stand-in](standin/) fails the way real APIs do, so the hard parts can be tested:
 
 - **An answer gets lost.** Every request is saved with its idempotency key before it is sent. After a timeout or a crash it goes out again with the same key, so nothing is created twice.
 - **The vendor is busy or broken.** The app waits as long as it is told to, or a little longer each time, and gives up after a set number of tries.
@@ -81,7 +81,7 @@ By default the "new system" is a local SQLite file. The app can also load into a
 - A real vendor would need its own adapter, and must offer idempotency keys, record versions and lookup by ID.
 - Held rows are answered one at a time. For thousands, ask for a cleaner file.
 - It can miss plausible mistakes, such as a date typed a year off. It uses English and US dollars.
-- There are no user accounts. The link works until the server stops. Anyone with full access to the computer can bypass the review steps, including an agent running under your account.
-- No outside person has used it, and it hasn't been tested with a screen reader.
+- There are no user accounts. The link works until the server stops. Anyone with full access to the computer can bypass the review steps, and so can an agent running under your account.
+- No outside person has used it, and it hasn't been tried on a Mac or with a screen reader.
 
 Zacharon directed this project. AI wrote the code and tests.
