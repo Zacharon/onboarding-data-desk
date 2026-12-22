@@ -129,9 +129,10 @@ def make(name, n_eq, n_wo, seed):
     def put(rows, cells, expect, why, values=None):
         rows.append(dict(cells=cells, expect=expect, why=why, values=values))
     faults = r.sample(range(n_eq), n_eq // 10)
+    faultpos = {i: n % 9 for n, i in enumerate(faults)}
     for i, e in enumerate(eq):
         cells, clear = render(e, ecol, {"status": h["status"]})
-        k = faults.index(i) % 9 if i in faults else None
+        k = faultpos.get(i)
         why = None
         if k == 0:
             cells[ecol["asset_tag"]], why = r.choice(["", "N/A", "TBD"]), "missing tag"
