@@ -425,6 +425,24 @@ class Queue(Base):
             self.d.run_job(job)
         self.assertEqual(self.d.target.records(1), [])
 
+    def test_a_lease_starts_after_the_wait_for_the_database(self):
+        self.start()
+        other = sqlite3.connect(self.d.folder / "desk.db", isolation_level=None, check_same_thread=False)
+        self.addCleanup(other.close)
+
+        def lease_left(take):
+            other.execute("BEGIN IMMEDIATE")
+            free = threading.Timer(1.5, other.execute, ("COMMIT",))
+            free.start()
+            job = take()
+            free.join()
+            until = self.d.con.execute("SELECT lease_until FROM jobs WHERE state='running'").fetchone()[0]
+            return job, until - time.time()
+        job, left = lease_left(lambda: jobs.claim(self.d.con, "w", 1.5))
+        self.assertGreater(left, 0, "the lease ran out before the work began")
+        _, left = lease_left(lambda: jobs.renew(self.d.con, job, 1.5))
+        self.assertGreater(left, 0, "a renewed lease had already run out")
+
     def test_failed_job_stops_the_line_and_can_be_retried(self):
         self.start()
         job = jobs.claim(self.d.con, "w")
@@ -448,24 +466,34 @@ class Queue(Base):
         self.assertEqual({r[0] for r in con.execute("SELECT state FROM jobs WHERE project_id=2")}, {"done"})
 
     def test_killing_workers_loses_and_repeats_nothing(self):
-        n = 3000
+        n = 1000
         self.ready([[f"T{i}", "x", "", "", ""] for i in range(n)], [[f"W{i}", f"T{i % n}", "2025-01-05", "", "Open"] for i in range(n)])
         self.d.start_load(BOT, "H")
+        r, live, kills, end = random.Random(1), {}, 0, time.time() + 90
 
-        def spawn(i, pause):
-            return subprocess.Popen([sys.executable, "-m", "desk.worker", str(self.d.folder), "--name", f"w{i}", "--lease", "0.6", "--pause", str(pause)],
-                                    cwd=ROOT, stdout=subprocess.DEVNULL)
-        r, live, kills, end = random.Random(1), [spawn(i, 0.15) for i in range(3)], 0, time.time() + 90
-        while kills < 8 and time.time() < end and self.d.con.execute("SELECT 1 FROM jobs WHERE state!='done'").fetchone():
-            time.sleep(0.45)
-            victim = live.pop(r.randrange(len(live)))
-            victim.kill()
-            victim.wait(timeout=30)
+        def spawn():
+            name = f"w{len(live) + kills}-{kills}"
+            live[name] = subprocess.Popen([sys.executable, "-m", "desk.worker", str(self.d.folder), "--name", name, "--lease", "1", "--pause", "0.15"],
+                                          cwd=ROOT, stdout=subprocess.DEVNULL)
+        for _ in range(3):
+            spawn()
+        # Kill whoever holds a job, at a random moment. The queue gives up on a job after five tries, so hit each one twice at most: a slow disk can cost it a lease too.
+        while kills < 6 and time.time() < end and self.d.con.execute("SELECT 1 FROM jobs WHERE state!='done'").fetchone():
+            held = self.d.con.execute("SELECT worker FROM jobs WHERE state='running' AND attempts<=2").fetchall()
+            victim = next((w for (w,) in held if w in live), None)
+            if victim is None:
+                time.sleep(0.01)
+                continue
+            time.sleep(r.uniform(0, 0.25))
+            p = live.pop(victim)
+            p.kill()
+            p.wait(timeout=30)
             kills += 1
-            live.append(spawn(10 + kills, 0.15))
-        for p in live:
+            spawn()
+        for p in live.values():
             p.wait(timeout=90)
         worker.work(self.d.folder)
+        self.assertEqual([tuple(x) for x in self.d.con.execute("SELECT kind,attempts,error FROM jobs WHERE state!='done'")], [])
         retried = self.d.con.execute("SELECT COUNT(*) FROM jobs WHERE attempts>1").fetchone()[0]
         self.assertGreater(kills, 3)
         self.assertGreater(retried, 0, "no job was interrupted, so this run proved nothing")

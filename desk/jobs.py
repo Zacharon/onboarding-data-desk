@@ -31,9 +31,9 @@ def enqueue(con, project_id, kind, payload, dedupe, stage):
 
 def claim(con, worker, lease=30.0, now=None):
     """Take the next job whose earlier stages are finished, or None."""
-    now = time.time() if now is None else now
     con.execute("BEGIN IMMEDIATE")
     try:
+        now = time.time() if now is None else now  # after the wait for the lock, or the lease could be over before it starts
         con.execute("UPDATE jobs SET state='failed', error=COALESCE(error,'worker stopped responding') "
                     "WHERE state='running' AND lease_until<? AND attempts>=?", (now, MAX_ATTEMPTS))
         row = con.execute(
@@ -67,8 +67,12 @@ def check(con, job):
 
 
 def renew(con, job, lease=30.0):
-    n = con.execute("UPDATE jobs SET lease_until=? WHERE id=? AND token=? AND state='running'",
-                    (time.time() + lease, job["id"], job["token"])).rowcount
+    con.execute("BEGIN IMMEDIATE")  # wait for the lock first, then read the clock
+    try:
+        n = con.execute("UPDATE jobs SET lease_until=? WHERE id=? AND token=? AND state='running'",
+                        (time.time() + lease, job["id"], job["token"])).rowcount
+    finally:
+        con.execute("COMMIT")
     if not n:
         raise LostLease(f"job {job['id']} was taken over")
 
