@@ -31,9 +31,8 @@ class Http(test_desk.Base):
     """Each test gets its own stand-in vendor. Waits between tries are recorded, not slept."""
 
     def setUp(self):
-        self.waits, folder = [], test_desk.tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(folder.cleanup)
-        self.vendor = StandIn(Path(folder.name) / "vendor.db", FAKE, hang=2.5)
+        self.waits = []
+        self.vendor = StandIn(":memory:", FAKE, hang=2.5)
         self.addCleanup(self.vendor.store.con.close)
         threading.Thread(target=self.vendor.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.vendor.server.server_close)
@@ -46,6 +45,27 @@ class Http(test_desk.Base):
 
     def held(self, entity="equipment"):
         return {r["external_id"]: r for r in self.vendor.store.rows(entity)}
+
+    def hold_late_write(self):
+        """Keep a late write at the vendor. Calling the result lets it land and waits until it has."""
+        go, landed, batch = threading.Event(), threading.Event(), self.vendor.batch
+
+        def held(entity, key, body, fault):
+            if fault != "late_commit":
+                return batch(entity, key, body, fault)
+            go.wait(60)
+            try:
+                return batch(entity, key, body, fault)
+            finally:
+                landed.set()
+
+        def land():
+            self.assertFalse(landed.is_set(), "the write landed too early to prove anything")
+            go.set()
+            self.assertTrue(landed.wait(30), "the write never landed")
+        self.vendor.hang, self.vendor.batch = 0, held
+        self.addCleanup(go.set)
+        return land
 
     def ever_created(self):
         """How many records the vendor ever made. It never reuses a number, so a duplicate that was later removed still shows."""
@@ -78,11 +98,12 @@ class Loading(Http):
             with self.subTest(fault), mock.patch.dict(os.environ, {"DESK_TARGET_TIMEOUT": "1" if "timeout" in fault or "late" in fault else "20"}):
                 before, name = self.ever_created(), f"H{i}"
                 self.ready([[f"{i}{t}", *r] for t, *r in EQUIPMENT], name=name)
+                land = self.hold_late_write() if fault == "late_commit" else None
                 self.vendor.next = [fault]
                 self.load(name)
                 self.assertEqual(self.vendor.next, [], "the fault was never used")
-                if fault == "late_commit":
-                    time.sleep(2)  # the write the caller gave up on lands now
+                if land:
+                    land()  # the write the caller gave up on
                 self.assertEqual(self.ever_created() - before, 3)
                 self.assertEqual(self.failing(name), [])
 
@@ -213,13 +234,12 @@ class Recovery(Http):
     def test_a_request_still_on_its_way_when_the_next_worker_starts(self):
         """Looking the ID up isn't enough here: the vendor hasn't saved the record yet, and will."""
         self.ready(EQUIPMENT)
-        self.vendor.hang, self.vendor.next = 6, ["late_commit"]  # long enough for a slow computer to look before it lands
-        lands = time.time() + 6
+        land, self.vendor.next = self.hold_late_write(), ["late_commit"]
         with mock.patch.dict(os.environ, {"DESK_TARGET_TIMEOUT": "1"}), mock.patch.object(HttpTarget, "tries", 1), mock.patch.object(worker.jobs, "MAX_ATTEMPTS", 1):
             self.load()
         self.assertEqual(self.ever_created(), 0)
         self.load()
-        time.sleep(max(0, lands - time.time()) + 3)
+        land()
         self.assertEqual(self.ever_created(), 3)
         self.assertEqual(self.failing(), [])
 

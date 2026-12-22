@@ -9,14 +9,16 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 from html.parser import HTMLParser
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 from urllib.parse import quote, urlencode
 
 from desk import clean, jobs, mapping, worker
-from desk.__main__ import TRIAL, prepare_trial
+from desk.__main__ import TRIAL, main, prepare_trial
 from desk.core import Agent, Desk, Person, Refused
 from desk.readers import BadFile, read_table
 from desk.target import StaleWrite
@@ -675,17 +677,18 @@ class Web(Base):
 
 class CommandLine(Base):
     def run_cli(self, *a):
-        r = subprocess.run([sys.executable, "-m", "desk", "--data", str(self.d.folder), *a], cwd=ROOT, capture_output=True, text=True)
-        return r.returncode, r.stdout or r.stderr
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["--data", str(self.d.folder), *a])
+        return code, out.getvalue() or err.getvalue()
 
     def test_agent_can_prepare_but_not_approve(self):
         write(self.dir / "e.csv", EQ, [["A", "Pump", "2020-01-02", "5", "Active"]])
         self.assertEqual(self.run_cli("create", "H")[0], 0)
         self.assertEqual(json.loads(self.run_cli("add", "H", "equipment", str(self.dir / "e.csv"))[1]), {"rows": 1})
         self.assertEqual(json.loads(self.run_cli("suggest", "H", "equipment")[1])["columns"]["asset_tag"], "Tag")
-        code, out = self.run_cli("load", "H")
-        self.assertEqual(code, 2)
-        self.assertIn("isn't approved", out)
+        r = subprocess.run([sys.executable, "-m", "desk", "--data", str(self.d.folder), "load", "H"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isn't approved", r.stderr)
         self.assertNotIn("approve ", subprocess.run([sys.executable, "-m", "desk", "--help"], cwd=ROOT, capture_output=True, text=True).stdout.split("positional")[1])
 
 
