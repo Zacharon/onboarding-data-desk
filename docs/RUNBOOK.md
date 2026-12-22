@@ -54,6 +54,9 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 |---|---|---|
 | "refused the token" | Expired or wrong token. The project stopped at once, without retrying | [Change the token](#change-the-token) |
 | "DESK_TARGET_TOKEN isn't set" | The worker started without it | Set it, restart, load again |
+| A row held under "The new system says this row is too large" | The vendor, or a proxy in front of it, refused that one record even when sent alone | Shorten its longest field on **Held rows**, or ask the vendor to raise the limit |
+| "request is too large (HTTP 413)" | A request with a single record in it was refused, but not because of what is in your file | Ask the vendor about the size limit, then **Load again** |
+| "the records are still being taken out" | An undo stopped before it was done. Nothing can be loaded until it is finished | [Finish the undo](#undo) |
 | "asked us to wait until" | The vendor named a time more than 5 minutes away. Nothing is sent before it | Leave `serve` running. It goes on by itself. If it gave up after 5 such answers, **Load again** later |
 | "isn't answering properly" | The vendor failed 6 times in a row, or for 5 minutes. The step was tried up to 5 times | Check the vendor's status page. Then **Load again**. It carries on from there |
 | "refused a whole batch request" | Wrong address, version or permission | Fix the connection, then **Load again**. The app then finds out whether anything in that request was saved |
@@ -80,7 +83,7 @@ Don't edit or delete the databases to clear an error. The list of what was sent 
 At the bottom of the Go-live report, under **Take the records back out**, tick **Yes, remove all of them** and press **Remove all records**. The app deletes every record this project created, in all its loads and repairs, work orders first. You can't undo only the last load, and a value that a repair changed isn't put back first. Then it reads everything back to check they are gone. Records it didn't create aren't touched.
 
 - Undo also deletes records that someone edited after the load. After people start working in the new system, agree with them first.
-- If a record can't be deleted because something else uses it, undo stops and says so. Fix that in the new system, then press **Finish taking the records out**.
+- If a record can't be deleted because something else uses it, undo stops and says so. Fix that in the new system, then press **Finish taking the records out** on the Overview. Until then the app refuses to load, even if you change an answer or a column.
 - The customer's files and your answers stay in the app, so you can load again.
 
 ## For agents and scripts

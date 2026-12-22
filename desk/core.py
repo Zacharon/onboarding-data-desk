@@ -290,6 +290,9 @@ class Desk:
         undone = self._one("SELECT COALESCE(MAX(id),0) m FROM log WHERE project_id=? AND action IN ('undid load','asked to load again')", p["id"])["m"]
         return _digest([maps, n, undone])
 
+    def undoing(self, pid):
+        return self._one("SELECT 1 FROM jobs WHERE project_id=? AND kind='undo' AND state!='done'", pid) is not None
+
     def start_load(self, actor, project, again=False):
         """Queue the whole load. Asking twice for the same inputs queues it once, unless `again` asks to repair what the new system holds."""
         p = self.project(project)
@@ -298,6 +301,9 @@ class Desk:
             raise Refused("add a file first")
 
         def go():
+            # Loading now would throw the rest of the undo away and put back what it has already taken out.
+            if self.undoing(p["id"]):
+                raise Refused("the records are still being taken out; finish that first")
             for f in fs:
                 m = self.latest(f["id"])
                 if m is None or not m["approved_by"]:
@@ -380,8 +386,11 @@ class Desk:
 
     def run_job(self, job, before_finish=None):
         """Do one queued job. Called by workers."""
-        self.target.run = job["dedupe"].split(":")[1]
-        {"index": self._index, "load": self._load, "tidy": self._tidy, "undo": self._undo}[job["kind"]](job, before_finish or (lambda: None))
+        self.target.run, self.target.claim = job["dedupe"].split(":")[1], lambda: jobs.check(self.con, job)
+        try:
+            {"index": self._index, "load": self._load, "tidy": self._tidy, "undo": self._undo}[job["kind"]](job, before_finish or (lambda: None))
+        finally:
+            self.target.claim = lambda: None
 
     def _finish(self, job, write, rows=0):
         def go():

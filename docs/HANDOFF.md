@@ -15,7 +15,7 @@ Customer: ______________________  Project: ______________________  New system ad
 | 7 | We agree with each answer, and with each row that was skipped | **Held rows**, under **Answers already given** | ☐ |
 | 8 | The new system holds these records from our files, and no extra ones from this project | Report: *the new system holds exactly the loaded rows* | ☐ |
 | 9 | Every field in the new system matches our file, and none was added or left out | Report: *stored values match the source* | ☐ |
-| 10 | Every work order points to a real piece of equipment | Report: *every asset tag points to a loaded record* | ☐ |
+| 10 | Every work order that names a piece of equipment points to one that was loaded. A work order without an asset tag isn't checked | Report: *every asset tag points to a loaded record* | ☐ |
 | 11 | None of our IDs is also used by a record from somewhere else | Report: *no ID is also used by a record this load didn't create* | ☐ |
 | 12 | We opened five records we know well in the new system, and they are right | By eye, in the new system: ____ ____ ____ ____ ____ | ☐ |
 | 13 | We know that undo deletes every record this project created, from all its loads and repairs, and doesn't bring back earlier values | **Take the records back out**, and [the runbook](RUNBOOK.md#undo) | ☐ |
@@ -23,7 +23,7 @@ Customer: ______________________  Project: ______________________  New system ad
 
 The report says **Ready to go live** only when all of its checks pass, and the app refuses a sign-off before that. Lines 4, 7, 12, 13 and 14 need a person. The app can't check them.
 
-Loading again after the sign-off cancels it. So does an update of the app that makes the report check more. Then read the new report and sign again.
+Loading again after the sign-off cancels it. So does an update of the app, if it changes what the report says. Then read the new report and sign again.
 
 Signed for the customer: ______________________  Date: ______________
 

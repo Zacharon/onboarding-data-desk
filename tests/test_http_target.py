@@ -110,6 +110,7 @@ class Loading(Http):
     def test_the_vendors_wait_is_respected_as_seconds_or_a_date(self):
         for after, least in (("7", 7), (formatdate(time.time() + 60, usegmt=True), 50)):
             self.waits.clear()
+            self.d.target.con.execute("DELETE FROM about WHERE name='next_allowed'")  # no time passes here, so the last wait would still count
             self.vendor.retry_after, self.vendor.next_read = after, ["rate_limit"]
             self.d.target.read(1, "equipment")
             self.assertEqual(len(self.waits), 1)
@@ -401,7 +402,7 @@ class Undo(Http):
         self.assertEqual(sorted(self.held()), ["A"])
         self.assertIn("can't be removed (in_use)", self.d._one("SELECT error FROM jobs WHERE state='failed'")["error"])
         self.vendor.store.remove(theirs)
-        self.load()  # the page's "Finish taking the records out"
+        self.undo()  # the page's "Finish taking the records out"
         self.assertEqual(self.held(), {})
         self.assertFalse(self.d._one("SELECT 1 FROM jobs WHERE state!='done'"))
 

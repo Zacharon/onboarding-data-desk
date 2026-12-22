@@ -7,7 +7,7 @@ The vendor here is a stand-in written for this project (`standin/`). Each guaran
 ## What each guarantee rests on
 
 **A lost answer doesn't create a record twice.** Before a batch is sent, it is written to a local outbox with a random idempotency key. It leaves the outbox when the vendor gives a definite answer. After a timeout, a dropped connection, a 500 or a killed worker, the same bytes go out again with the same key, and the vendor returns its first answer instead of creating more. A new worker finishes the outbox before it starts anything else. While a result is unknown, the request stays in the outbox, and neither a load nor an undo can finish.
-Just before every try, the worker checks that it still holds the job, that the request is still open, and that its key is less than 12 hours old. A paused worker that wakes up late stops there.
+Just before every try, the worker checks that no other worker has taken over its job, that the request is still open, and that its key is less than 12 hours old. A paused worker that wakes up late stops there.
 *Needs:* a vendor that remembers keys for at least 12 hours. After that the app stops trusting a key. It looks for records with the request's own source tag, adopts them if they are there, and sends the request again if they aren't.
 
 **No row is lost.** A chunk of rows is a job in a durable queue. It is done only when every row in it was confirmed or held with a reason. A killed worker's lease runs out and another worker takes the job.
@@ -20,7 +20,7 @@ Just before every try, the worker checks that it still holds the job, that the r
 
 **The report doesn't trust the load.** It reads all pages back and compares every field with what the source rows should give, by name and exact value. A field that is missing, or that nobody asked for, is a difference, even when it is empty. It finds missing, extra, doubled and changed records, whatever the vendor's answers said. Each source row must be loaded, merged, skipped or held. Sign-off runs the same report again and refuses if anything differs. It also refuses if a decision, a mapping or a step changed on this side while the report was running. That check and the signature are one transaction.
 
-**Undo is proved.** It deletes every record the project created, in all its loads and repairs, work orders first. Then it reads all pages again, and it isn't finished while one of those records is still there. It doesn't put back the values a record had before a repair changed it. The app doesn't keep those.
+**Undo is proved.** It deletes every record the project created, in all its loads and repairs, work orders first. Then it reads all pages again, and it isn't finished while one of those records is still there. A record whose ID was changed in the new system is found by the vendor's own ID. An undo that stopped halfway has to be finished before anything can be loaded again. It doesn't put back the values a record had before a repair changed it. The app doesn't keep those.
 
 **The preview writes nothing.** It plans removals with the same code as the repair, and saves nothing here or at the vendor.
 
@@ -28,11 +28,12 @@ Just before every try, the worker checks that it still holds the job, that the r
 
 | Answer | What happens |
 |---|---|
-| `Retry-After` on a 429 or a server error | Waits that long, plus a little at random. If that is more than 5 minutes, it saves the time, and no worker sends anything before then. A day is the most it waits before asking again |
+| `Retry-After` on a 429 or a server error | Saves the time, waits that long plus a little at random, and tries again. Every worker on the same data folder looks at the saved time before each try, so none of them asks sooner. If the wait is more than 5 minutes, the job goes back to the queue until then. A vendor that asks for more than a day is asked again after a day |
 | 500, timeout, dropped connection | Waits 0.25 s, doubling to 8 s, at random between half and all of that. After 6 failures the job goes back to the queue, up to 5 times |
 | 401 or 403 | Stops the whole project. More tries can't help and could lock the account |
 | One record refused | Holds that row with the vendor's reason and loads the rest |
-| A whole request refused | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered, so the request also stays open |
+| 413, the request is too large | Checks whether any of it was saved, then sends the rest in requests half the size, down to one record. A record that is too large alone is held |
+| A whole request refused in another way | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered, so the request also stays open |
 
 ## Where it doesn't hold
 

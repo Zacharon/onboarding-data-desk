@@ -18,7 +18,7 @@ cd onboarding-data-desk
 python -m desk try
 ```
 
-On a Mac or Linux, use `python3`. Your browser opens on the sample hospital, and everything you do is deleted when you stop the app. [FIVE_MINUTE_TEST.md](FIVE_MINUTE_TEST.md) has the customer's answers and what you should end up with.
+On a Mac or Linux, use `python3`. Your browser opens on the sample hospital, and everything you do is deleted when you stop the app with Ctrl+C. [FIVE_MINUTE_TEST.md](FIVE_MINUTE_TEST.md) has the customer's answers and what you should end up with.
 
 ## Use your own files
 
@@ -54,8 +54,9 @@ Keep the link private, because it gives access to the app. Scripts and agents ca
 By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected. [A stand-in](standin/) fails the way real APIs do, so the hard parts can be tested:
 
 - **An answer gets lost.** Every request is saved with its idempotency key before it is sent. After a timeout or a crash it goes out again with the same key, so nothing is created twice. Until its result is known, nothing can be finished or undone.
-- **The vendor is busy or broken.** The app waits as long as the vendor asks, even if that is hours. If the vendor names no time, it waits a little longer after each try. It gives up after a set number of tries.
+- **The vendor is busy or broken.** The app waits as long as the vendor asks, even if that is hours. All workers keep to that time. If the vendor names none, it waits a little longer after each try. It gives up after a set number of tries.
 - **The token expired.** It stops at once and says so.
+- **A request is too large.** It sends the same records in smaller requests, after checking whether any were saved.
 - **The vendor refuses a row.** That row waits for a person, with the vendor's reason. The rest are loaded.
 - **The vendor saved something else.** The report reads every record back and compares every field, including fields nobody asked for. Sign-off is refused until they match.
 - **You want to look first, or go back.** A preview shows what would be created, changed and removed, and writes nothing. Undo removes every record this project created, in all its loads and repairs. It doesn't bring back earlier values.

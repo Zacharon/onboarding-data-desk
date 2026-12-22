@@ -1,4 +1,5 @@
 """Failures found in review and by the full failure test. Each finding has a test here that failed before its fix. A few tests are extra cover."""
+import http.client
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import test_desk  # noqa: E402
 from test_desk import ANN, BOT  # noqa: E402
 from test_http_target import EQUIPMENT, ORDERS, Http  # noqa: E402
 
-from desk import http_target, jobs, worker  # noqa: E402
+from desk import http_target, jobs, web, worker  # noqa: E402
 from desk.core import Desk, Refused  # noqa: E402
 from desk.http_target import HttpTarget  # noqa: E402
 from desk.target import StaleWrite, Unavailable  # noqa: E402
@@ -306,7 +307,7 @@ class Waiting(Http):
 
     def test_a_refusal_that_is_not_json_is_final(self):
         t = self.d.target
-        for status in (400, 404, 413, 422):
+        for status in (400, 404, 422):
             with self.subTest(status):
                 n, row = [], {**ROW, "key": f"K{status}"}
                 with answers(lambda *a: n.append(1) or (status, None, b"<html>no</html>")), self.assertRaises(http_target.RefusedRequest):
@@ -386,6 +387,216 @@ class UndoWords(Http):
         worker.work(self.d.folder)
         self.assertEqual(self.held(), {})
         self.assertIn("from all loads and repairs", self.d._all("SELECT * FROM log ORDER BY rowid DESC")[0]["detail"])
+
+
+
+class UnfinishedUndo(Http):
+    """A failed undo has taken some records out. Only finishing it may come next."""
+
+    def blocked(self):
+        self.ready([*EQUIPMENT, ["D", "Cart", "", "a lot", "Active"]])
+        self.load()
+        self.assertEqual(sorted(self.held()), ["A", "B", "C"])
+        theirs = self.vendor.store.add("work_orders", "W9", {"asset_tag": "A"})
+        self.d.undo_load(ANN, "H")
+        worker.work(self.d.folder)
+        self.assertEqual(sorted(self.held()), ["A"])
+        self.vendor.store.remove(theirs)
+        return self.ever_created()
+
+    def page(self, method="GET", path="/p/H", fields=None):
+        if not hasattr(self, "app"):
+            with mock.patch("desk.worker.work"):
+                test_desk.Web.start(self)
+        return test_desk.Web.ask(self, method, path, fields)
+
+    def test_a_changed_decision_cannot_turn_it_into_a_load(self):
+        made = self.blocked()
+        self.d.decide(ANN, "H", "equipment", [5], None, "skip", "not theirs")
+        for again in (False, True):
+            with self.assertRaisesRegex(Refused, "still being taken out"):
+                self.d.start_load(BOT, "H", again=again)
+        body = self.page()[1]
+        self.assertIn("Finish taking the records out", body)
+        self.assertNotIn("Load again", body)
+        with mock.patch("desk.worker.work"):
+            self.page("POST", "/p/H/report/undo", {"sure": "yes"})
+        worker.work(self.d.folder)
+        self.assertEqual((self.held(), self.ever_created()), ({}, made))
+        self.assertFalse(self.d._one("SELECT 1 FROM jobs WHERE state!='done'"))
+
+    def test_it_can_be_finished_when_a_mapping_waits_for_approval(self):
+        self.blocked()
+        self.d.con.execute("UPDATE mappings SET approved_by=NULL")
+        self.assertIn("Finish taking the records out", self.page()[1])
+        self.d.undo_load(ANN, "H")
+        worker.work(self.d.folder)
+        self.assertEqual(self.held(), {})
+
+
+class TooBig(Http):
+    """Something between here and the vendor refuses large requests with a page of HTML."""
+
+    def limit(self, size, path_end=""):
+        self.sizes = []
+
+        def fake(t, path, body, key):
+            if body is not None and path.endswith(path_end):
+                self.sizes.append(len(body))
+                if len(body) > size:
+                    return 413, None, b"<html>too large</html>"
+            return ONCE(t, path, body, key)
+        return mock.patch.object(HttpTarget, "_once", fake)
+
+    def rows(self, n, **more):
+        return [{**ROW, "key": f"K{i:03}", "row_no": i + 2, "data": {"description": "new"}, **more} for i in range(n)]
+
+    def outbox(self):
+        return self.d.target.con.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+
+    def test_a_load_goes_on_in_smaller_requests(self):
+        t = self.d.target
+        with self.limit(700):
+            self.assertEqual(t.put_chunk(1, "equipment:2", 5, self.rows(100)), {})
+            self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (100, 100, 0))
+            self.assertLess(sum(s > 700 for s in self.sizes), 20, "it should remember the size that worked")
+            self.assertEqual(t.remove_project(1, 9, ["equipment"]), 100)
+        self.assertEqual(self.held(), {})
+
+    def test_a_request_saved_by_an_earlier_worker_is_not_sent_for_ever(self):
+        t = self.d.target
+        with mock.patch.object(HttpTarget, "_once", mock.Mock(side_effect=KeyboardInterrupt)), self.assertRaises(KeyboardInterrupt):
+            t._send(1, "equipment:2", 5, "equipment", [{"op": "create", "external_id": r["key"], "source": f"{t._tag(1)}1:{r['row_no']}", "fields": r["data"]} for r in self.rows(40)])
+        self.assertEqual(self.outbox(), 1)
+        with self.limit(700):
+            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(40)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (40, 40, 0))
+
+    def test_what_the_vendor_did_save_is_adopted_and_not_made_twice(self):
+        """The vendor saved the first try and the answer was lost. The second try is refused on the way."""
+        t, n = self.d.target, []
+
+        def fake(t, path, body, key):
+            n.append(1)
+            if len(n) == 1:
+                ONCE(t, path, body, key)
+                raise ConnectionResetError
+            return (413, None, b"<html>") if len(n) == 2 else ONCE(t, path, body, key)
+        with answers(fake):
+            self.assertEqual(t.put_chunk(1, "equipment:2", 5, self.rows(10)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (10, 10, 0))
+
+    def test_one_row_that_is_too_large_is_held_and_the_rest_load(self):
+        rows = self.rows(8)
+        rows[3]["data"] = {"description": "x" * 2000}
+        with self.limit(900, "/batch"):
+            refused = self.d.target.put_chunk(1, "equipment:2", 5, rows)
+        self.assertEqual({k: v[1] for k, v in refused.items()}, {5: "too_big"})
+        self.assertEqual((len(self.held()), self.outbox()), (7, 0))
+        self.assertIn("too_big", web.CODES)
+
+
+class SharedWait(Http):
+    """A wait the vendor asks for holds for every worker, however the answer arrives."""
+
+    def saved(self):
+        row = self.d.target.con.execute("SELECT value FROM about WHERE name='next_allowed'").fetchone()
+        return float(row[0]) if row else 0
+
+    def test_a_wait_counts_even_when_the_rest_of_the_answer_is_lost(self):
+        class Short:
+            status, headers = 429, {"Retry-After": "40"}
+
+            def read(self):
+                raise http.client.IncompleteRead(b"{")
+        real, n = http.client.HTTPConnection.getresponse, []
+        with mock.patch.object(http.client.HTTPConnection, "getresponse", lambda c: real(c) if n.append(1) or len(n) > 1 else Short()):
+            self.d.target.read(1, "equipment")
+        self.assertEqual(len(self.waits), 1)
+        self.assertGreaterEqual(self.waits[0], 40)
+
+    def test_a_second_worker_waits_too(self):
+        other, order = Desk(self.d.folder), []
+        self.addCleanup(other.close)
+
+        def fake(t, *request):
+            order.append("first" if t is self.d.target else "second")
+            return (429, "60", b"{}") if len(order) == 1 else ONCE(t, *request)
+
+        def sleep(seconds):
+            if not self.waits:  # the first worker has just been told to wait
+                self.waits.append(seconds)
+                other.target.read(1, "equipment")
+                self.assertEqual(order, ["first", "second"])
+                self.assertGreater(sum(self.waits[1:]), 50, "the second worker asked without waiting")
+            else:
+                self.waits.append(seconds)
+        with mock.patch.object(HttpTarget, "_once", fake), mock.patch.object(HttpTarget, "sleep", staticmethod(sleep)):
+            self.d.target.read(1, "equipment")
+        self.assertEqual(order, ["first", "second", "first"])
+
+    def test_a_wait_given_to_another_worker_meanwhile_is_respected(self):
+        """This worker is between two tries of its own when another one is told to wait."""
+        n = []
+
+        def fake(t, *request):
+            n.append(1)
+            if len(n) == 1:
+                t.con.execute("INSERT INTO about VALUES('next_allowed',?)", (repr(time.time() + 90),))
+                return 500, None, b"{}"
+            return ONCE(t, *request)
+        with mock.patch.object(HttpTarget, "_once", fake):
+            self.d.target.read(1, "equipment")
+        self.assertGreater(sum(self.waits), 80)
+
+    def test_a_shorter_wait_never_replaces_a_longer_one(self):
+        self.d.target.read(1, "equipment")
+        until = time.time() + 200
+        replies = [(429, "5", b"{}")]
+
+        def fake(t, *request):
+            if replies:
+                t.con.execute("INSERT INTO about VALUES('next_allowed',?)", (repr(until),))
+                return replies.pop()
+            return ONCE(t, *request)
+        with mock.patch.object(HttpTarget, "_once", fake):
+            self.d.target.read(1, "equipment")
+        self.assertEqual(self.saved(), until)
+
+
+class LostClaim(Http):
+    def test_a_worker_whose_job_was_taken_over_sends_nothing(self):
+        """It stops after saving the request, for longer than its lease. The next worker has the job but hasn't written yet."""
+        self.ready(EQUIPMENT)
+        self.d.start_load(BOT, "H")
+        self.d.run_job(jobs.claim(self.d.con, "index"))
+        job, t = jobs.claim(self.d.con, "first"), self.d.target
+        deliver, second = t._deliver, {}
+
+        def late(*a):
+            self.d.con.execute("UPDATE jobs SET lease_until=0 WHERE id=?", (job["id"],))
+            second.update(jobs.claim(self.d.con, "second"))
+            return deliver(*a)
+        with mock.patch.object(t, "_deliver", late), self.assertRaises(jobs.LostLease):
+            self.d.run_job(job)
+        self.assertEqual((second["id"], self.writes(), self.held()), (job["id"], 0, {}))
+        self.d.run_job(second)
+        self.assertEqual((len(self.held()), self.ever_created()), (3, 3))
+
+
+class Renamed(Http):
+    def test_a_record_the_vendor_renamed_is_removed_as_the_preview_said(self):
+        self.ready(EQUIPMENT)
+        self.load()
+        con = self.vendor.store.con
+        con.execute("UPDATE records SET external_id='Z',version=version+1 WHERE external_id='A'")
+        con.commit()
+        self.d.approve(ANN, "H", "equipment", self.d.edit(BOT, "H", "equipment", {**test_desk.EQ_MAP, "asset_tag": "Name", "description": "Tag"})["digest"])
+        said = self.d.preview("H")
+        self.assertIn("Z", json.dumps(said))
+        self.load()
+        self.assertEqual(sorted(self.held()), ["BED", "FAN", "PUMP"])
+        self.assertEqual(self.failing(), [])
 
 
 if __name__ == "__main__":

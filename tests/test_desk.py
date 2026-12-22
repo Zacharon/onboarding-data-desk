@@ -1,6 +1,7 @@
 import csv
 import http.client
 import json
+import os
 import random
 import sqlite3
 import subprocess
@@ -9,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import date
 from html.parser import HTMLParser
 from io import StringIO
@@ -18,7 +19,7 @@ from unittest import mock
 from urllib.parse import quote, urlencode
 
 from desk import clean, jobs, mapping, worker
-from desk.__main__ import TRIAL, main, prepare_trial
+from desk.__main__ import TRIAL, main, prepare_trial, try_it
 from desk.core import Agent, Desk, Person, Refused
 from desk.readers import BadFile, read_table
 from desk.target import StaleWrite
@@ -690,6 +691,26 @@ class CommandLine(Base):
         self.assertEqual(r.returncode, 2)
         self.assertIn("isn't approved", r.stderr)
         self.assertNotIn("approve ", subprocess.run([sys.executable, "-m", "desk", "--help"], cwd=ROOT, capture_output=True, text=True).stdout.split("positional")[1])
+
+
+class LeftOver(unittest.TestCase):
+    def practise(self, folder_context):
+        app = mock.Mock(link="http://127.0.0.1:1/")
+        app.server.serve_forever.side_effect = KeyboardInterrupt
+        out = StringIO()
+        with mock.patch("desk.web.App", return_value=app), mock.patch("tempfile.TemporaryDirectory", folder_context), \
+                mock.patch.dict(os.environ), redirect_stdout(out):
+            try_it(browser=False)
+        return out.getvalue()
+
+    def test_a_trial_folder_that_could_not_be_deleted_is_named(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            said = self.practise(lambda **_: nullcontext(folder))
+        self.assertIn(folder, said)
+        self.assertIn("You can delete it", said)
+
+    def test_a_trial_that_cleaned_up_says_nothing_more(self):
+        self.assertNotIn("You can delete it", self.practise(tempfile.TemporaryDirectory))
 
 
 class OutsideReviewFixes(Base):

@@ -44,7 +44,7 @@ def try_it(port=0, browser=True):
         print(f"Open this link: {app.link}\n\n"
               f"Then follow {SAMPLE.parent / 'FIVE_MINUTE_TEST.md'}\n"
               "It has the customer's answers and says what you should end up with.\n\n"
-              "Press Ctrl+C here to stop. Everything you did is deleted.", flush=True)
+              "Press Ctrl+C here to stop. That deletes everything you did.", flush=True)
         app.start_worker()
         if browser:
             webbrowser.open(app.link)
@@ -52,6 +52,8 @@ def try_it(port=0, browser=True):
             app.server.serve_forever()
         except KeyboardInterrupt:
             app.server.server_close()
+    if Path(folder).exists():  # Windows keeps a file that is still open
+        print(f"Some files were still in use, so this folder is left. You can delete it: {folder}", flush=True)
     return 0
 
 

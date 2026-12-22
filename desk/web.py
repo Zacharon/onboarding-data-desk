@@ -49,7 +49,7 @@ CODES = {"missing": "Required cell is blank", "ambiguous_date": "Date can be rea
          "no_match": "Points to equipment that isn't loaded", "wrong_order": "Dates are in the wrong order", "swapped_date": "Day and month may be switched", "placeholder_date": "Date looks like a stand-in for “none”",
          "broken_cell": "Cell was damaged by a spreadsheet", "ditto": "Means “same as above”", "footer_row": "Looks like a total or note", "repeated_header": "Repeats the column names",
          "heading_row": "May be a heading", "unclear_unit": "Unit isn’t clear", "vendor_rejected": "The new system refused this row",
-         "already_there": "The new system already has this ID"}
+         "already_there": "The new system already has this ID", "too_big": "The new system says this row is too large"}
 ORDERS = [("", "Choose…"), ("mdy", "Month first (3/4 is March 4)"), ("dmy", "Day first (3/4 is 3 April)"), ("hold", "Mixed: hold unclear dates")]
 
 
@@ -302,7 +302,7 @@ class App:
         states = {r["state"]: r["n"] for r in d._all("SELECT state,COUNT(*) n FROM jobs WHERE project_id=? GROUP BY state", p["id"])}
         busy = any(states.get(s) for s in ("queued", "running")) and not states.get("failed")
         held = d._one("SELECT COUNT(DISTINCT x.file_id||':'||x.row_no) n FROM problems x JOIN files f ON f.id=x.file_id WHERE f.project_id=?", p["id"])["n"]
-        load, undoing = "", bool(d._one("SELECT 1 FROM jobs WHERE project_id=? AND kind='undo' AND state!='done'", p["id"]))
+        load, undoing = "", d.undoing(p["id"])
         if busy:
             if not (self.worker and self.worker.is_alive()):
                 self.start_worker()
@@ -310,15 +310,19 @@ class App:
             late = d._one("SELECT error FROM jobs WHERE project_id=? AND state='queued' AND error IS NOT NULL AND run_after>? ORDER BY run_after DESC", p["id"], time.time() + 60)
             wait = f"<p>Waiting: {e(late['error'].split(': ', 1)[-1])}.</p>" if late else ""
             load = f"<section><h2>{'Taking the records out' if undoing else 'Loading'}</h2><p role=status>{states.get('done', 0)} of {total} steps done. This page updates by itself.</p>{wait}</section>"
+        elif undoing:  # whatever else has changed since, this has to be finished before anything can be loaded
+            err = d._one("SELECT error FROM jobs WHERE project_id=? AND state='failed'", p["id"])["error"]
+            load = (f"<section><h2>Taking the records out</h2><p class='note err'>A step failed {tag('bad', 'Stopped')}<br>{e(err)}<br>Trying again carries on from there. Nothing can be loaded until this is finished.</p>"
+                    f"{self.form_open(base + '/report/undo')}<input type=hidden name=sure value=yes><button class=main>Finish taking the records out</button></form></section>")
         elif ready:
             msg = f"<p>{held:,} rows are held. <a href='{base}/held'>Answer the questions</a>, then load again.</p>" if held else ""
             if states.get("failed"):
                 err = d._one("SELECT error FROM jobs WHERE project_id=? AND state='failed'", p["id"])["error"]
-                msg = f"<p class='note err'>A step failed {tag('bad', 'Stopped')}<br>{e(err)}<br>{'Trying again carries on from there.' if undoing else 'Loading again retries it. Nothing is loaded twice.'}</p>"
+                msg = f"<p class='note err'>A step failed {tag('bad', 'Stopped')}<br>{e(err)}<br>Loading again retries it. Nothing is loaded twice.</p>"
             again = "<input type=hidden name=again value=yes>" if states and d.target.remote and not states.get("failed") else ""
             where = f"<p>Loads into <code>{e(d.target.where)}</code></p>" if d.target.remote else ""
             load = (f"<section><h2>Load into the new system</h2>{where}{msg}<p><a href='{base}/preview'>See what a load would change</a> before anything is written.</p>"
-                    f"{self.form_open(base + '/load')}{again}<button class=main>{'Finish taking the records out' if undoing else 'Load again' if states else 'Load'}</button></form></section>")
+                    f"{self.form_open(base + '/load')}{again}<button class=main>{'Load again' if states else 'Load'}</button></form></section>")
         return self.shell(p["name"], f"<h1>{e(p['name'])}</h1>{flash}{''.join(out)}{load}", p["name"], "", refresh=busy)
 
     def mapping(self, d, p, ent, base, flash):

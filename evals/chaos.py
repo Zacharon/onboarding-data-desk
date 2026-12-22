@@ -253,7 +253,7 @@ def run(folder, rows, seed, small):
         # 4. undo
         before = others(db, f"desk-{install}:{pid[victim]}:")
         d.undo_load(PERSON, victim)
-        undo_kills, p3 = killer.run(d, lambda: d.start_load(AGENT, victim), 1 if small else 3, least, most)
+        undo_kills, p3 = killer.run(d, lambda: d.undo_load(PERSON, victim), 1 if small else 3, least, most)
         left = sum(map(len, in_vendor(db, install, pid[victim]).values()))
         disturbed = len(set(before) ^ set(others(db, f"desk-{install}:{pid[victim]}:")))
         d.close()

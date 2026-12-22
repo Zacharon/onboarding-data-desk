@@ -48,6 +48,11 @@ class RefusedRequest(Stopped):
         self.definite = definite
 
 
+class TooBig(RefusedRequest):
+    """The body was too large. Often a proxy says so, not the vendor. The same records may fit in smaller requests."""
+    landed = False  # whether an earlier try of the same request did get through
+
+
 class AlreadyDone(StaleWrite):
     """Another worker already finished the request this one was about to send."""
 
@@ -58,6 +63,8 @@ class InUse(Stopped):
 
 class HttpTarget:
     remote, run, recording, tries, patience, sleep = True, None, True, TRIES, PATIENCE, staticmethod(time.sleep)
+    batch = BATCH  # records in one request; halved when one is refused as too large
+    claim = staticmethod(lambda: None)  # raises when the job this worker is doing now belongs to another
 
     def __init__(self, folder, url, token="", timeout=30.0):
         self.folder, self.timeout = Path(folder), timeout
@@ -130,7 +137,27 @@ class HttpTarget:
             headers["Idempotency-Key"] = key
         self.http.request("GET" if body is None else "POST", self.base + path, body, headers)
         r = self.http.getresponse()
-        return r.status, r.headers.get("Retry-After"), r.read()
+        try:
+            raw = r.read()
+        except (OSError, http.client.HTTPException):
+            if r.status == 200:
+                raise
+            raw = b""  # the status and the time to wait arrived, and they are what counts
+        return r.status, r.headers.get("Retry-After"), raw
+
+    def _wait_turn(self, began, waited):
+        """Wait until the time the vendor last gave any worker. `waited` is the latest one this request has already waited for."""
+        while True:
+            row = self.con.execute("SELECT value FROM about WHERE name='next_allowed'").fetchone()
+            until = float(row["value"]) if row else 0
+            if until <= waited:
+                return waited
+            early = until - time.time()
+            if early > 0:
+                if time.monotonic() - began + early > self.patience:
+                    raise _told_to_wait(until)
+                self.sleep(early)
+            waited = until
 
     def _call(self, pid, entity, call, path, body=None, key=None, ready=None):
         """Send one request until the answer is definite, and give up only in a way that is safe to resume.
@@ -139,14 +166,9 @@ class HttpTarget:
         """
         if not self._token:
             raise Stopped("DESK_TARGET_TOKEN isn't set where the worker runs. Set it, then load again")
-        row = self.con.execute("SELECT value FROM about WHERE name='next_allowed'").fetchone()
-        early = float(row["value"]) - time.time() if row else 0
-        if early > self.patience:
-            raise _told_to_wait(float(row["value"]))
-        if early > 0:
-            self.sleep(early)
-        failures, tries, began = 0, 0, time.monotonic()
+        failures, tries, began, waited = 0, 0, time.monotonic(), 0
         while True:
+            waited = self._wait_turn(began, waited)
             if ready:
                 ready()
             tries, start, status, after, answer = tries + 1, time.monotonic(), None, None, None
@@ -165,8 +187,13 @@ class HttpTarget:
             ms = round((time.monotonic() - start) * 1000)
             if outcome != "ok":
                 self._hang_up()
-            wait, asked, final = 0.0, _seconds(after), outcome in ("ok", "token_refused", "refused")
+            wait, asked, until, final = 0.0, _seconds(after), 0, outcome in ("ok", "token_refused", "refused")
             if not final:
+                if asked:
+                    until = time.time() + asked
+                    if self.recording:  # kept on disk, so that no other worker asks sooner
+                        self.con.execute("INSERT INTO about VALUES('next_allowed',?) ON CONFLICT DO UPDATE SET value=excluded.value "
+                                         "WHERE CAST(excluded.value AS REAL)>CAST(value AS REAL)", (repr(until),))
                 failures += outcome != "rate_limited"
                 wait = min(8, 0.25 * 2 ** min(tries, 6)) * random.uniform(0.5, 1)
                 wait = max(wait, asked * random.uniform(1, 1.1))
@@ -177,17 +204,16 @@ class HttpTarget:
                 return answer
             if outcome == "token_refused":
                 raise Stopped(f"the new system refused the token (HTTP {status}). Put a working one in DESK_TARGET_TOKEN, restart, then load again")
+            if status == 413:
+                raise TooBig(f"the new system says even the smallest {call} request is too large (HTTP 413). The connection needs fixing, not the data", isinstance(answer, dict))
             if outcome == "refused":
                 raise RefusedRequest(f"the new system refused a whole {call} request (HTTP {status}, {_code(answer)}). The connection needs fixing, not the data", isinstance(answer, dict))
-            until = time.time() + asked if asked else 0
-            if final and asked:
-                if self.recording:  # kept on disk, so that no other worker asks sooner
-                    self.con.execute("INSERT INTO about VALUES('next_allowed',?) ON CONFLICT DO UPDATE SET value=excluded.value", (repr(until),))
-                if failures < self.tries:
-                    raise _told_to_wait(until)
+            if final and asked and failures < self.tries:
+                raise _told_to_wait(until)
             if final:
                 raise Unavailable(f"the new system isn't answering properly (last result: {outcome.replace('_', ' ')}, {tries} tries)", until)
             self.sleep(wait)
+            waited = max(waited, until)
 
     def _note(self, pid, entity, call, key, tries, status, outcome, ms, wait, answer):
         """Record the request. Counts and codes only: no IDs from the file, no cell values, no token. A dry run records nothing."""
@@ -222,6 +248,7 @@ class HttpTarget:
 
         def ready():
             # A worker can be paused for hours between saving a request and sending it, so look again each time.
+            self.claim()
             self._current(*fence)
             if not self.con.execute("SELECT 1 FROM outbox WHERE key=?", (key,)).fetchone():
                 raise AlreadyDone("another worker finished this request")
@@ -229,6 +256,11 @@ class HttpTarget:
                 raise Unavailable("a saved request is too old to send as it is. The next try looks up what it did first")
         try:
             results = self._call(pid, entity, "batch", f"/v1/{quote(entity)}/batch", body, key, ready).get("results")
+        except TooBig as x:
+            # The same bytes would be refused for ever. An earlier try may have got through, so look before letting go of them.
+            x.landed = self._landed(fence, r)
+            self._tx(lambda: self.con.execute("DELETE FROM outbox WHERE key=?", (key,)), fence)
+            raise
         except RefusedRequest as x:
             if x.definite:
                 self.con.execute("DELETE FROM outbox WHERE key=?", (key,))
@@ -265,7 +297,7 @@ class HttpTarget:
                     if self._landed(fence, r):
                         continue
                 self._deliver(fence, r, since)
-            except AlreadyDone:
+            except (AlreadyDone, TooBig):  # too big: the caller looks at what is there and sends the rest in smaller requests
                 continue
 
     def _landed(self, fence, r):
@@ -287,11 +319,20 @@ class HttpTarget:
 
     def _lookup(self, pid, entity, keys):
         """{external ID: (this project's records, someone else's)}"""
-        out, tag = {k: ([], []) for k in keys}, self._tag(pid)
-        for i in range(0, len(keys), BATCH):
-            for r in self._call(pid, entity, "lookup", f"/v1/{quote(entity)}/lookup", json.dumps({"external_ids": keys[i:i + BATCH]}))["records"]:
+        out, tag, at = {k: ([], []) for k in keys}, self._tag(pid), 0
+        while at < len(keys):
+            part = keys[at:at + self.batch]
+            try:
+                records = self._call(pid, entity, "lookup", f"/v1/{quote(entity)}/lookup", json.dumps({"external_ids": part}))["records"]
+            except TooBig:
+                if len(part) == 1:
+                    raise
+                self.batch = len(part) // 2
+                continue
+            for r in records:
                 if r["external_id"] in out:
                     out[r["external_id"]][not (r["source"] or "").startswith(tag)].append(r)
+            at += len(part)
         return out
 
     def put_chunk(self, project_id, chunk, token, rows):
@@ -316,15 +357,30 @@ class HttpTarget:
                     own.append((pid, entity, r["key"], mine[0]["id"], chunk))
             if own:
                 self._tx(lambda: [self._own(*x) for x in own], fence)
-            for i in range(0, len(ops), BATCH):
-                for op, res in self._send(pid, chunk, token, entity, ops[i:i + BATCH]):
+            at, shrunk = 0, False
+            while at < len(ops):
+                part, done = ops[at:at + self.batch], []
+                try:
+                    done = self._send(pid, chunk, token, entity, part)
+                except TooBig as x:
+                    if len(part) > 1:  # look again before sending the rest, in case some of this did get through
+                        self.batch, shrunk = len(part) // 2, True
+                        again += [by_key[op["external_id"]] for op in ops[at:]]
+                        break
+                    r = by_key[part[0]["external_id"]]
+                    if x.landed:
+                        again.append(r)
+                    else:
+                        refused[r["row_no"]] = (None, "too_big", "the new system says this row is too large to accept")
+                at += len(part)
+                for op, res in done:
                     r = by_key[op["external_id"]]
                     if res["status"] == "error":
                         x = res.get("error") or {}
                         refused[r["row_no"]] = (next((k for k in r["data"] if k == x.get("field")), None), "vendor_rejected", f"the new system refused this row: {self._clean(x.get('message')) or 'it gave no reason'}")
                     elif res["status"] not in ("created", "updated"):  # not processed, or changed since we looked
                         again.append(r)
-            stuck = stuck + 1 if len(again) == len(todo) else 0
+            stuck = stuck + 1 if len(again) == len(todo) and not shrunk else 0
             if stuck == 5:
                 raise Unavailable("the new system kept leaving the same rows unprocessed")
             todo = again
@@ -361,19 +417,32 @@ class HttpTarget:
         self._tx(lambda: None, (pid, "*", token))
         self._settle(pid, "*", token)
         for entity in reversed(order):
+            everything = None
             while True:
                 old = {r["vendor_id"]: r["key"] for r in self.con.execute(
-                    "SELECT key,vendor_id FROM ledger WHERE project_id=? AND entity=? AND stale=1 ORDER BY key LIMIT ?", (pid, entity, BATCH))}
+                    "SELECT key,vendor_id FROM ledger WHERE project_id=? AND entity=? AND stale=1 ORDER BY key LIMIT ?", (pid, entity, self.batch))}
                 if not old:
                     break
                 there = {r["id"]: r for mine, _ in self._lookup(pid, entity, sorted(set(old.values()))).values() for r in mine}
+                if len(there.keys() & old.keys()) < len(old):  # gone, or the vendor changed its external ID: only the pages can tell
+                    if everything is None:
+                        everything = {r["id"]: {"version": r["version"], "external_id": r["key"]} for r in self.read(pid, entity)[0]}
+                    there = {**everything, **there}
                 gone = [i for i in old if i not in there]
                 self.con.executemany("DELETE FROM ledger WHERE project_id=? AND entity=? AND vendor_id=?", [(pid, entity, i) for i in gone])
-                ops = [{"op": "delete", "id": i, "version": there[i]["version"], "external_id": old[i]} for i in old if i in there]
-                done = self._send(pid, "*", token, entity, ops) if ops else []
+                ops = [{"op": "delete", "id": i, "version": there[i]["version"], "external_id": there[i]["external_id"]} for i in old if i in there]
+                try:
+                    done = self._send(pid, "*", token, entity, ops) if ops else []
+                except TooBig:
+                    if len(ops) == 1:
+                        raise
+                    self.batch = len(ops) // 2
+                    continue
                 n = sum(r["status"] == "deleted" for _, r in done)
                 blocked = [r for _, r in done if r["status"] == "error"]
                 removed += n
+                if n < len(done):
+                    everything = None  # something changed since those pages were read
                 if blocked and not n:
                     raise InUse(f"{len(blocked)} of the {entity.replace('_', ' ')} records can't be removed ({_code(blocked[0])}). "
                                   "Something this load didn't create may still use them. Sort that out in the new system, then try again")
@@ -389,7 +458,7 @@ class HttpTarget:
             for r in page["records"]:
                 if (r["source"] or "").startswith(tag):
                     file_id, _, row_no = r["source"][len(tag):].partition(":")
-                    mine.append({"project_id": project_id, "entity": entity, "key": r["external_id"], "id": r["id"], "data": r["fields"],
+                    mine.append({"project_id": project_id, "entity": entity, "key": r["external_id"], "id": r["id"], "version": r["version"], "data": r["fields"],
                                  "file_id": int(file_id) if file_id.isdecimal() else None, "row_no": int(row_no) if row_no.isdecimal() else None})
                 else:
                     others.add(r["external_id"])
