@@ -2,6 +2,7 @@ import csv
 import http.client
 import json
 import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote, urlencode
 
 from desk import clean, jobs, mapping, worker
@@ -35,8 +37,18 @@ def write(path, header, rows, **kw):
     return path
 
 
+def unsynced(*a, real=sqlite3.connect, **kw):
+    """A database that does not wait for the disk. Only a power cut could tell the difference, and no test cuts the power."""
+    con = real(*a, **kw)
+    con.execute("PRAGMA synchronous=OFF")
+    return con
+
+
 class Base(unittest.TestCase):
     def setUp(self):
+        quick = mock.patch("sqlite3.connect", unsynced)
+        quick.start()
+        self.addCleanup(quick.stop)
         t = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(t.cleanup)
         self.dir = Path(t.name)
@@ -488,8 +500,11 @@ class Web(Base):
 
     def setUp(self):
         super().setUp()
+        self.start()
+
+    def start(self):
         self.app = App(self.d.folder, "Ann")
-        threading.Thread(target=self.app.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.app.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.app.server.server_close)
         self.addCleanup(self.app.server.shutdown)
 

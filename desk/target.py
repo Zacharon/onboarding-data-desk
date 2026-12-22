@@ -1,18 +1,51 @@
-"""Stand-in for the new system the customer is moving into.
+"""Where records are loaded to. `open_target` picks one.
 
+Target is a practice system in a local file, used unless a web address is set.
 It is a separate database on purpose: like a real system, it can't share a
 transaction with the queue. It accepts one chunk at a time, replaces that chunk
 whole, and refuses a token older than the last one it saw for the chunk.
+HttpTarget, in http_target.py, has the same methods and talks to a vendor's API.
 """
 import json
+import os
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 
 class StaleWrite(Exception):
     pass
 
 
+class TargetError(Exception):
+    """The new system couldn't do it. The message is safe to show: no token and no customer values."""
+
+
+class Unavailable(TargetError):
+    """It may work later, so the job is tried again."""
+
+
+class Stopped(TargetError):
+    """Trying again won't help until a person changes something."""
+
+
+def open_target(folder):
+    """The folder remembers its address, so a new terminal can't quietly load somewhere else."""
+    folder, url = Path(folder), os.environ.get("DESK_TARGET_URL", "").strip().rstrip("/")
+    ledger, local = folder / "http_target.db", folder / "target.db"
+    if not url and not ledger.exists():
+        return Target(local)
+    if not ledger.exists() and local.exists():
+        with closing(Target(local)) as t:
+            if t.con.execute("SELECT 1 FROM records LIMIT 1").fetchone():
+                raise ValueError("this data folder already loaded into the local practice system; use a new folder for a web address")
+    from .http_target import HttpTarget
+    return HttpTarget(folder, url, os.environ.get("DESK_TARGET_TOKEN", ""), float(os.environ.get("DESK_TARGET_TIMEOUT") or 30))
+
+
 class Target:
+    remote, where, run = False, "a practice system on this computer", None
+
     def __init__(self, path):
         self.con = sqlite3.connect(path, timeout=30, isolation_level=None)
         self.con.row_factory = sqlite3.Row
@@ -24,7 +57,11 @@ class Target:
         CREATE TABLE IF NOT EXISTS fences(project_id INTEGER, chunk TEXT, token INTEGER, PRIMARY KEY(project_id,chunk));
         """)
 
+    def close(self):
+        self.con.close()
+
     def put_chunk(self, project_id, chunk, token, rows):
+        """Make the chunk hold exactly these rows. Returns {row number: (field, code, reason)} for refused rows."""
         c = self.con
         c.execute("BEGIN IMMEDIATE")
         try:
@@ -39,9 +76,14 @@ class Target:
                           [(project_id, r["entity"], r["key"], r["file_id"], r["row_no"], chunk,
                             json.dumps(r["data"], sort_keys=True)) for r in rows])
             c.execute("COMMIT")
+            return {}
         except BaseException:
             c.execute("ROLLBACK")
             raise
+
+    def read(self, project_id, entity):
+        """Everything the new system holds: this project's records, and the IDs of records it didn't create."""
+        return self.records(project_id, entity), set()
 
     def records(self, project_id, entity=None):
         q, a = "SELECT * FROM records WHERE project_id=?", [project_id]
@@ -52,7 +94,7 @@ class Target:
     def keys(self, project_id, entity):
         return {r["key"] for r in self.con.execute("SELECT key FROM records WHERE project_id=? AND entity=?", (project_id, entity))}
 
-    def remove_project(self, project_id, token):
+    def remove_project(self, project_id, token, order=()):
         """Undo a load. Raising the project fence stops a late worker from putting rows back."""
         c = self.con
         c.execute("BEGIN IMMEDIATE")

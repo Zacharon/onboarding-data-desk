@@ -93,3 +93,9 @@ def fail(con, job, error):
     wait = min(60, 2 ** job["attempts"]) * random.uniform(0.5, 1.0)
     con.execute("UPDATE jobs SET state=?,run_after=?,error=? WHERE id=? AND token=? AND state='running'",
                 ("failed" if last else "queued", time.time() + wait, str(error)[:500], job["id"], job["token"]))
+
+
+def stop(con, job, error):
+    """Stop the whole project at once: a person has to act first, and more tries could lock the account."""
+    con.execute("UPDATE jobs SET state='failed',error=? WHERE project_id=? AND (state='queued' OR id=? AND token=? AND state='running')",
+                (str(error)[:500], job["project_id"], job["id"], job["token"]))

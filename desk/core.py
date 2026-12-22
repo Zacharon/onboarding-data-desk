@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from . import clean, jobs, mapping
 from .readers import read_file
-from .target import Target
+from .target import open_target
 
 ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 200
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS outcomes(file_id INTEGER, row_no INTEGER, outcome TEX
 CREATE TABLE IF NOT EXISTS problems(file_id INTEGER, row_no INTEGER, field TEXT, code TEXT, raw TEXT, message TEXT, hint TEXT, col TEXT,
   PRIMARY KEY(file_id,row_no,field));
 CREATE TABLE IF NOT EXISTS signoffs(project_id INTEGER, digest TEXT, by TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS runs(project_id INTEGER, run TEXT, started REAL, finished REAL, rows INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id,run));
 CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at TEXT, project_id INTEGER, actor TEXT, action TEXT, detail TEXT);
 """
 
@@ -68,11 +70,15 @@ class Desk:
         self.con = sqlite3.connect(self.folder / "desk.db", timeout=30, isolation_level=None)
         self.con.row_factory = sqlite3.Row
         self.con.executescript(SCHEMA + jobs.SCHEMA)
-        self.target = Target(self.folder / "target.db")
+        try:
+            self.target = open_target(self.folder)
+        except BaseException:
+            self.con.close()
+            raise
 
     def close(self):
         self.con.close()
-        self.target.con.close()
+        self.target.close()
 
     # ---- helpers -------------------------------------------------------------
     def _one(self, q, *a):
@@ -275,14 +281,14 @@ class Desk:
 
     # ---- loading -------------------------------------------------------------
     def _version(self, p):
-        """Changes whenever an approved mapping or a decision changes, or a load is undone."""
+        """Changes whenever an approved mapping or a decision changes, a load is undone, or someone asks to send it all again."""
         maps = [(f["entity"], (self.latest(f["id"], True) or {}).get("digest")) for f in self.files(p)]
         n = self._one("SELECT COALESCE(MAX(d.id),0) m FROM decisions d JOIN files f ON f.id=d.file_id WHERE f.project_id=?", p["id"])["m"]
-        undone = self._one("SELECT COALESCE(MAX(id),0) m FROM log WHERE project_id=? AND action='undid load'", p["id"])["m"]
+        undone = self._one("SELECT COALESCE(MAX(id),0) m FROM log WHERE project_id=? AND action IN ('undid load','asked to load again')", p["id"])["m"]
         return _digest([maps, n, undone])
 
-    def start_load(self, actor, project):
-        """Queue the whole load. Asking twice for the same inputs queues it once."""
+    def start_load(self, actor, project, again=False):
+        """Queue the whole load. Asking twice for the same inputs queues it once, unless `again` asks to repair what the new system holds."""
         p = self.project(project)
         fs = self.files(p)
         if not fs:
@@ -296,6 +302,8 @@ class Desk:
             if self._one("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')", p["id"]):
                 if not self._one("SELECT 1 FROM jobs WHERE project_id=? AND state='failed'", p["id"]):
                     raise Refused("a load is already running")
+            if again and not self._one("SELECT 1 FROM jobs WHERE project_id=? AND state='failed'", p["id"]):
+                self._log(p["id"], actor, "asked to load again")
             v = self._version(p)
             if self._one("SELECT 1 FROM jobs WHERE project_id=? AND dedupe LIKE ?", p["id"], f"{p['id']}:{v}:%"):
                 self.con.execute("UPDATE jobs SET state='queued',attempts=0,run_after=0 WHERE project_id=? AND state='failed'", (p["id"],))
@@ -309,6 +317,9 @@ class Desk:
                     part = nos[k:k + CHUNK]
                     jobs.enqueue(self.con, p["id"], "load", {"file": f["id"], "first": part[0], "last": part[-1]},
                                  f"{p['id']}:{v}:load:{f['id']}:{part[0]}", base + 2 + 2 * i)
+            if self.target.remote:  # last, because equipment can't go while work orders still point to it
+                jobs.enqueue(self.con, p["id"], "tidy", {}, f"{p['id']}:{v}:tidy", base + 3 + 2 * len(fs))
+            self.con.execute("INSERT INTO runs(project_id,run,started) VALUES(?,?,?)", (p["id"], v, time.time()))
             self._log(p["id"], actor, "started load", v)
             return v
         return self._tx(go)
@@ -366,7 +377,20 @@ class Desk:
 
     def run_job(self, job, before_finish=None):
         """Do one queued job. Called by workers."""
-        (self._index if job["kind"] == "index" else self._load)(job, before_finish or (lambda: None))
+        self.target.run = job["dedupe"].split(":")[1]
+        {"index": self._index, "load": self._load, "tidy": self._tidy, "undo": self._undo}[job["kind"]](job, before_finish or (lambda: None))
+
+    def _finish(self, job, write, rows=0):
+        def go():
+            write()
+            self.con.execute("UPDATE runs SET finished=?,rows=rows+? WHERE project_id=? AND run=?", (time.time(), rows, job["project_id"], self.target.run))
+        jobs.finish(self.con, job, go)
+
+    def _tidy(self, job, before_finish):
+        p = self._one("SELECT * FROM projects WHERE id=?", job["project_id"])
+        self.target.tidy(p["id"], job["token"], list(self.pack(p)["entities"]))
+        before_finish()
+        self._finish(job, lambda: None)
 
     def _index(self, job, before_finish):
         fid = job["payload"]["file"]
@@ -384,15 +408,36 @@ class Desk:
         def write():
             self.con.execute("DELETE FROM keys WHERE file_id=?", (fid,))
             self.con.executemany("INSERT INTO keys VALUES(?,?,?)", out)
-        jobs.finish(self.con, job, write)
+        self._finish(job, write)
 
     def _load(self, job, before_finish):
         fid, lo, hi = job["payload"]["file"], job["payload"]["first"], job["payload"]["last"]
         p, f, ent, m, fixes = self._context(fid)
-        key = ent["key"]
         rows = [(r["row_no"], json.loads(r["data"])) for r in
                 self._all("SELECT * FROM raw_rows WHERE file_id=? AND row_no BETWEEN ? AND ? ORDER BY row_no", fid, lo, hi)]
         refs = {fld: self.target.keys(p["id"], s["ref"].split(".")[0]) for fld, s in ent["fields"].items() if s.get("ref")}
+        good, outcomes, problems = self._judge(p, f, ent, m, fixes, rows, refs, lambda key: [
+            r["row_no"] for r in self._all("SELECT row_no FROM keys WHERE file_id=? AND key=? ORDER BY row_no", fid, key)])
+        refused = self.target.put_chunk(p["id"], f"{f['entity']}:{lo}", job["token"], good)
+        if refused:
+            data = {r["row_no"]: r["data"] for r in good}
+            outcomes = [(a, n, "held", None) if n in refused else (a, n, *rest) for a, n, *rest in outcomes]
+            for n, (fld, code, why) in refused.items():
+                fld = fld if fld in ent["fields"] else ent["key"]
+                problems.append((fid, n, fld, code, str(data[n][fld] or ""), why, None, m["columns"].get(fld)))
+        before_finish()
+
+        def write():
+            for sql in ("DELETE FROM outcomes WHERE file_id=? AND row_no BETWEEN ? AND ?",
+                        "DELETE FROM problems WHERE file_id=? AND row_no BETWEEN ? AND ?"):
+                self.con.execute(sql, (fid, lo, hi))
+            self.con.executemany("INSERT INTO outcomes VALUES(?,?,?,?)", outcomes)
+            self.con.executemany("INSERT INTO problems VALUES(?,?,?,?,?,?,?,?)", problems)
+        self._finish(job, write, len(rows))
+
+    def _judge(self, p, f, ent, m, fixes, rows, refs, rows_with):
+        """Decide what happens to each row, without writing anything. Returns (rows to load, outcomes, problems)."""
+        fid, key = f["id"], ent["key"]
         near = {fld: _loose_index(ks) for fld, ks in refs.items()}
         good, outcomes, problems = [], [], []
         for n, raw in rows:
@@ -405,7 +450,7 @@ class Desk:
                 if fld not in bad and data[fld] and data[fld] not in ks:
                     bad[fld] = ("no_match", data[fld], f"{data[fld]} isn't a loaded {fld}", near[fld].get(_loose(data[fld])))
             if data[key] and not bad:
-                same = [r["row_no"] for r in self._all("SELECT row_no FROM keys WHERE file_id=? AND key=? ORDER BY row_no", fid, data[key])]
+                same = rows_with(data[key])
                 if len(same) > 1:
                     differ, unmoved = set(), [c for c in raw if c not in m["columns"].values()]
                     for o in same:
@@ -427,16 +472,49 @@ class Desk:
             else:
                 outcomes.append((fid, n, "loaded", json.dumps(blanked) if blanked else None))
                 good.append({"entity": f["entity"], "key": data[key], "file_id": fid, "row_no": n, "data": data})
-        self.target.put_chunk(p["id"], f"{f['entity']}:{lo}", job["token"], good)
-        before_finish()
+        return good, outcomes, problems
 
-        def write():
-            for sql in ("DELETE FROM outcomes WHERE file_id=? AND row_no BETWEEN ? AND ?",
-                        "DELETE FROM problems WHERE file_id=? AND row_no BETWEEN ? AND ?"):
-                self.con.execute(sql, (fid, lo, hi))
-            self.con.executemany("INSERT INTO outcomes VALUES(?,?,?,?)", outcomes)
-            self.con.executemany("INSERT INTO problems VALUES(?,?,?,?,?,?,?,?)", problems)
-        jobs.finish(self.con, job, write)
+    def preview(self, project):
+        """Say what a load would do to the new system, by reading it and writing nothing."""
+        p, out, keys = self.project(project), [], {}
+        for f in self.files(p):
+            if not self.latest(f["id"], True):
+                raise Refused(f"the {f['entity']} mapping isn't approved")
+            p, f, ent, m, fixes = self._context(f["id"])
+            rows, by_key = self._raw(f["id"]), {}
+            for n, raw in rows:
+                k = None if "*" in fixes.get(n, {}) else self._clean_row(p, ent, m, raw, fixes.get(n, {}))[0][ent["key"]]
+                if k:
+                    by_key.setdefault(k, []).append(n)
+            refs = {fld: keys.get(s["ref"].split(".")[0], set()) for fld, s in ent["fields"].items() if s.get("ref")}
+            good, outcomes, problems = self._judge(p, f, ent, m, fixes, rows, refs, lambda k: by_key.get(k, []))
+            stored, others = self.target.read(p["id"], f["entity"])
+            have = {}
+            for r in stored:
+                have.setdefault(r["key"], r["data"])
+            taken = [r for r in good if r["key"] in others and r["key"] not in have]
+            good = [r for r in good if r["key"] not in others or r["key"] in have]
+            keys[f["entity"]] = {r["key"] for r in good}
+            create = [{"id": r["key"], "row": r["row_no"]} for r in good if r["key"] not in have]
+            update = [{"id": r["key"], "row": r["row_no"], "fields": ch} for r in good if r["key"] in have and (ch := _changed(r["data"], have[r["key"]]))]
+            remove = [{"id": k} for k in sorted(have) if k not in keys[f["entity"]]]
+            held = Counter(x[3] for x in problems) + Counter({"already_there": len(taken)} if taken else {})
+            n = Counter(o[2] for o in outcomes)
+            out.append({"entity": f["entity"], "rows": len(rows), "create": len(create), "update": len(update), "remove": len(remove),
+                        "unchanged": len(good) - len(create) - len(update), "merged": n["merged"], "skipped": n["skipped"], "held": n["held"] + len(taken),
+                        "held_by_reason": dict(held), "examples": {"create": create[:10], "update": update[:10], "remove": remove[:10]}})
+        return {"project": p["name"], "new_system": self.target.where, "written": 0, "files": out}
+
+    def run_numbers(self, p):
+        """How the latest load went. These describe the work, so they aren't part of what is signed."""
+        r = self._one("SELECT * FROM runs WHERE project_id=? ORDER BY started DESC LIMIT 1", p["id"])
+        if r is None or r["finished"] is None:
+            return None
+        secs = max(r["finished"] - r["started"], 0.001)
+        held = self._all("SELECT x.code, COUNT(DISTINCT x.file_id||':'||x.row_no) n FROM problems x JOIN files f ON f.id=x.file_id WHERE f.project_id=? GROUP BY x.code ORDER BY n DESC", p["id"])
+        again = self._one("SELECT COALESCE(SUM(attempts-1),0) n FROM jobs WHERE project_id=? AND dedupe LIKE ? AND attempts>1", p["id"], f"{p['id']}:{r['run']}:%")["n"]
+        return {"run": r["run"], "rows": r["rows"], "seconds": round(secs, 2), "rows_per_second": round(r["rows"] / secs, 1), "steps_repeated": again,
+                "held_by_reason": {h["code"]: h["n"] for h in held}, **(self.target.counts(p["id"], r["run"]) if self.target.remote else {})}
 
     # ---- exceptions ----------------------------------------------------------
     def problems(self, project):
@@ -508,9 +586,9 @@ class Desk:
 
     # ---- go-live checks ------------------------------------------------------
     def report(self, project):
-        """Compare the customer's file with what the new system really holds."""
+        """Compare the customer's file with what the new system really holds, read back record by record."""
         p = self.project(project)
-        pack, checks, sections = self.pack(p), [], []
+        pack, checks, sections, differences = self.pack(p), [], [], []
 
         def check(name, ok, detail):
             checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -520,6 +598,7 @@ class Desk:
         check("Loading finished", set(left) == {"done"}, ", ".join(f"{n} {s}" for s, n in left.items() if s != "done") or ("all jobs done" if left else "not started"))
         check("The load used the latest approvals and decisions", fresh, "up to date" if fresh else "load again")
         fs = self.files(p)
+        held_there = {f["entity"]: self.target.read(p["id"], f["entity"]) for f in fs}
         missing = [e for e in pack["entities"] if e not in {f["entity"] for f in fs}]
         check("Every expected file was added", not missing, "missing: " + ", ".join(missing) if missing else f"{len(fs)} files")
         for f in fs:
@@ -529,41 +608,57 @@ class Desk:
             raw = self._raw(f["id"])
             out = {r["row_no"]: r for r in self._all("SELECT * FROM outcomes WHERE file_id=?", f["id"])}
             n = Counter(r["outcome"] for r in out.values())
-            stored = self.target.records(p["id"], e)
-            check(f"{e}: every source row is accounted for", set(out) == {k for k, _ in raw},
+            stored, others = held_there[e]
+            check(f"{e}: every source row is accounted for", set(out) == {k for k, _ in raw} and len(raw) == n["loaded"] + n["merged"] + n["held"] + n["skipped"],
                   f"{len(raw)} rows = {n['loaded']} loaded + {n['merged']} merged + {n['held']} held + {n['skipped']} skipped")
             if f["expected_rows"] is not None:
                 check(f"{e}: row count matches the customer's count", len(raw) == f["expected_rows"], f"file has {len(raw)}, customer said {f['expected_rows']}")
-            check(f"{e}: the new system holds exactly the loaded rows",
-                  Counter((r["file_id"], r["row_no"]) for r in stored) == Counter((f["id"], k) for k, r in out.items() if r["outcome"] == "loaded"), f"{len(stored)} records found")
+            gone, extra, wrong = self._compare(p, f, ent, raw, out, stored) if m else ([], [], [])
+            money = {}
+            differences += [{"entity": e, **x} for x in gone + extra + wrong]
+            check(f"{e}: the new system holds exactly the loaded rows", not gone and not extra,
+                  f"{len(stored)} records found" + (f", {len(gone)} missing, {len(extra)} that shouldn't be there" if gone or extra else ""))
             check(f"{e}: no rows are waiting for a decision", not n["held"], f"{n['held']} held")
-            wrong, money = 0, {}
-            if m:
-                _, _, _, body, fixes = self._context(f["id"])
-                src = dict(raw)
-                for r in stored:
-                    if r["row_no"] not in src:
-                        wrong += 1
-                        continue
-                    want, bad, _ = self._clean_row(p, ent, body, src[r["row_no"]], fixes.get(r["row_no"], {}))
-                    wrong += bool(bad) or want != r["data"] or r["key"] != want[ent["key"]]
-            check(f"{e}: stored values match the source", m and not wrong, f"{wrong} differences in {len(stored)} records")
+            check(f"{e}: stored values match the source", m and not wrong, f"{len(wrong)} differences in {len(stored)} records")
+            if self.target.remote:
+                twice = {r["key"] for r in stored} & others
+                check(f"{e}: no ID is also used by a record this load didn't create", not twice, f"{len(twice)} shared IDs")
             for fld, s in ent["fields"].items():
                 if s.get("ref"):
-                    have = self.target.keys(p["id"], s["ref"].split(".")[0])
-                    lost = sum(1 for r in stored if r["data"][fld] and r["data"][fld] not in have)
+                    have = {r["key"] for r in held_there.get(s["ref"].split(".")[0], ([], set()))[0]}
+                    lost = sum(1 for r in stored if r["data"].get(fld) and r["data"][fld] not in have)
                     check(f"{e}: every {fld} points to a loaded record", not lost, f"{lost} broken links")
                 if s["type"] == "money" and m and m["body"]["columns"].get(fld):
-                    money[fld] = f"{sum((Decimal(r['data'][fld]) for r in stored if r['data'][fld]), Decimal(0)):,.2f}"
+                    money[fld] = f"{sum((_amount(r['data'].get(fld)) for r in stored), Decimal(0)):,.2f}"
             blanked = Counter(x for r in out.values() if r["outcome"] == "loaded" and r["detail"] for x in json.loads(r["detail"]))
             unused = [c for c in json.loads(f["columns"]) if not m or c not in m["body"]["columns"].values()]
             sections.append({"entity": e, "file": f["name"], "sha256": f["sha256"], "rows": len(raw), "outcomes": dict(n), "money": money,
                              "blanked": dict(blanked), "unused_columns": unused, "above": json.loads(f["above"]),
-                             "unlinked": {fld: sum(not r["data"][fld] for r in stored) for fld, s in ent["fields"].items() if s.get("ref")}})
-        digest = _digest([v, checks, sections])
+                             "unlinked": {fld: sum(not r["data"].get(fld) for r in stored) for fld, s in ent["fields"].items() if s.get("ref")}})
+        digest = _digest([v, checks, sections, differences])
         s = self._one("SELECT * FROM signoffs WHERE project_id=? ORDER BY rowid DESC LIMIT 1", p["id"])
         return {"project": p["name"], "as_of": p["as_of"], "go": all(c["ok"] for c in checks), "checks": checks, "files": sections,
+                "differences": differences[:200], "run": self.run_numbers(p), "new_system": self.target.where,
                 "digest": digest, "signed_off": dict(s) if s and s["digest"] == digest else None}
+
+    def _compare(self, p, f, ent, raw, out, stored):
+        """Work every loaded row out again from the customer's file and compare each field. Returns (missing, extra, different)."""
+        _, _, _, body, fixes = self._context(f["id"])
+        src, got, gone, extra, wrong = dict(raw), {}, [], [], []
+        for r in stored:
+            got.setdefault((r["file_id"], r["row_no"]), []).append(r)
+        for n in sorted(k for k, r in out.items() if r["outcome"] == "loaded"):
+            want, bad, _ = self._clean_row(p, ent, body, src[n], fixes.get(n, {})) if n in src else ({}, True, None)
+            found = got.pop((f["id"], n), [])
+            if not found:
+                gone.append({"what": "missing", "row": n, "id": want.get(ent["key"]), "fields": []})
+                continue
+            extra += [{"what": "extra", "row": n, "id": r["key"], "fields": []} for r in found[1:]]
+            fields = sorted(want) if bad else _changed(want, found[0]["data"]) + ([ent["key"]] if found[0]["key"] != want[ent["key"]] else [])
+            if fields:
+                wrong.append({"what": "different", "row": n, "id": found[0]["key"], "fields": fields})
+        extra += [{"what": "extra", "row": r["row_no"], "id": r["key"], "fields": []} for rs in got.values() for r in rs]
+        return gone, extra, wrong
 
     def sign_off(self, actor, project, digest):
         self._person(actor)
@@ -575,8 +670,25 @@ class Desk:
         self.con.execute("INSERT INTO signoffs VALUES(?,?,?,?)", (p["id"], digest, actor.name, _now()))
         self._log(p["id"], actor, "signed off", digest)
 
+    def _undo(self, job, before_finish):
+        p = self._one("SELECT * FROM projects WHERE id=?", job["project_id"])
+        n = self.target.remove_project(p["id"], job["token"], list(self.pack(p)["entities"]))
+        before_finish()
+
+        def write():
+            self._forget(p)
+            self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'undid load',?)", (_now(), p["id"], job["payload"]["by"], f"{n} records removed"))
+        jobs.finish(self.con, job, write)
+
+    def _forget(self, p):
+        for sql in ("DELETE FROM outcomes WHERE file_id=?", "DELETE FROM problems WHERE file_id=?", "DELETE FROM keys WHERE file_id=?"):
+            self.con.executemany(sql, self.con.execute("SELECT id FROM files WHERE project_id=?", (p["id"],)).fetchall())
+
     def undo_load(self, actor, project):
-        """Take this project's records back out of the new system. The customer's rows stay here."""
+        """Take this project's records back out of the new system. The customer's rows stay here.
+
+        Over HTTP this can be slow or be cut short, so it is queued and a worker finishes it. Returns the count when it's done at once, else None.
+        """
         self._person(actor)
         p = self.project(project)
 
@@ -584,10 +696,12 @@ class Desk:
             self.con.execute("UPDATE token_seq SET value=value+1")
             token = self._one("SELECT value FROM token_seq")["value"]
             self.con.execute("DELETE FROM jobs WHERE project_id=? AND state!='done'", (p["id"],))
-            for sql in ("DELETE FROM outcomes WHERE file_id IN (SELECT id FROM files WHERE project_id=?)",
-                        "DELETE FROM problems WHERE file_id IN (SELECT id FROM files WHERE project_id=?)",
-                        "DELETE FROM keys WHERE file_id IN (SELECT id FROM files WHERE project_id=?)"):
-                self.con.execute(sql, (p["id"],))
+            if self.target.remote:
+                stage = self._one("SELECT COALESCE(MAX(stage),0) m FROM jobs WHERE project_id=?", p["id"])["m"] + 1
+                jobs.enqueue(self.con, p["id"], "undo", {"by": f"person:{actor.name}"}, f"{p['id']}:{self._version(p)}:undo:{token}", stage)
+                self._log(p["id"], actor, "asked to undo load")
+                return None
+            self._forget(p)
             n = self.target.remove_project(p["id"], token)
             self._log(p["id"], actor, "undid load", f"{n} records removed")
             return n
@@ -603,6 +717,19 @@ def _other_unit(col, spec):
     if spec["type"] == "money" and re.search(r"\$[km]\b", col, re.I):
         return re.search(r"\$[km]\b", col, re.I)[0]
     return None
+
+
+def _changed(want, have):
+    return [k for k in want if have.get(k) != want[k]]
+
+
+def _amount(x):
+    """A stored amount, or nothing if the new system mangled it. The field check reports that record."""
+    try:
+        x = Decimal(str(x))
+    except ArithmeticError:
+        return Decimal(0)
+    return x if x.is_finite() else Decimal(0)
 
 
 def _loose(k):
