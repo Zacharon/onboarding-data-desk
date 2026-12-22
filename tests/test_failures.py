@@ -136,6 +136,38 @@ class LateWorker(Http):
         self.assertGreater(self.d.report("H")["run"]["steps_repeated"], 0)
 
 
+class ExactReport(Http):
+    def test_missing_extra_and_retyped_fields_are_differences(self):
+        self.ready(EQUIPMENT)
+        self.load()
+        digest = self.d.report("H")["digest"]
+        held = self.held()
+        nullable = next(k for k, v in self.stored()["B"].items() if v is None)
+
+        def edit(key, fn):
+            fields = dict(self.stored()[key])
+            fn(fields)
+            self.vendor.store.con.execute("UPDATE records SET fields=? WHERE id=?", (json.dumps(fields), held[key]["id"]))
+        edit("A", lambda f: f.update(surprise="x"))
+        edit("B", lambda f: f.pop(nullable))
+        edit("C", lambda f: f.update(purchase_cost=str(f["purchase_cost"]) if not isinstance(f["purchase_cost"], str) else float(f["purchase_cost"])))
+        report = self.d.report("H")
+        self.assertFalse(report["go"])
+        page = json.dumps(report, default=str)
+        for name in ("surprise", nullable, "purchase_cost"):
+            self.assertIn(name, page)
+        with self.assertRaises(Refused):
+            self.d.sign_off(ANN, "H", digest)
+        self.d.start_load(BOT, "H", again=True)
+        worker.work(self.d.folder)
+        self.assertEqual(self.failing(), [])
+
+    def test_the_chaos_check_is_as_strict(self):
+        self.assertTrue(chaos.same({"a": 1, "b": None}, {"b": None, "a": 1}))
+        for have in ({"a": "1", "b": None}, {"a": 1}, {"a": 1, "b": None, "c": None}, {"a": 1.0, "b": None}, {"a": True, "b": None}):
+            self.assertFalse(chaos.same({"a": 1, "b": None}, have), have)
+
+
 class VendorWords(Http):
     def test_a_token_that_looks_like_a_code_is_never_kept(self):
         token = "madeupfortests"

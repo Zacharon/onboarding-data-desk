@@ -662,7 +662,7 @@ class Desk:
                 gone.append({"what": "missing", "row": n, "id": want.get(ent["key"]), "fields": []})
                 continue
             extra += [{"what": "extra", "row": n, "id": r["key"], "fields": []} for r in found[1:]]
-            fields = sorted(want) if bad else _changed(want, found[0]["data"]) + ([ent["key"]] if found[0]["key"] != want[ent["key"]] else [])
+            fields = sorted(want) if bad else differing(want, found[0]["data"]) + ([ent["key"]] if found[0]["key"] != want[ent["key"]] else [])
             if fields:
                 wrong.append({"what": "different", "row": n, "id": found[0]["key"], "fields": fields})
         extra += [{"what": "extra", "row": r["row_no"], "id": r["key"], "fields": []} for rs in got.values() for r in rs]
@@ -725,10 +725,6 @@ def _other_unit(col, spec):
     if spec["type"] == "money" and re.search(r"\$[km]\b", col, re.I):
         return re.search(r"\$[km]\b", col, re.I)[0]
     return None
-
-
-def _changed(want, have):
-    return [k for k in want if have.get(k) != want[k]]
 
 
 def _amount(x):

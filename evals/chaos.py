@@ -86,8 +86,8 @@ def ever_created(db):
 
 
 def same(want, have):
-    return all(have.get(k) == v or v is not None and have.get(k) is not None and str(have[k]) == str(v) for k, v in want.items()) and not {
-        k for k, v in have.items() if v is not None and k not in want}
+    """Exactly the same fields with exactly the same values: a missing field isn't an empty one, and 1 isn't "1"."""
+    return json.dumps(want, sort_keys=True) == json.dumps(have, sort_keys=True)
 
 
 def compare(want, have):
@@ -154,8 +154,16 @@ def damage(db, install, pid, r, each):
         if what == "missing":
             con.execute("DELETE FROM records WHERE id=?", (rec,))
         elif what == "different":
-            f = json.loads(fields)
-            f[r.choice(["description", "opened_at", "status"])] = "x"
+            f, how = json.loads(fields), i // 3 % 4
+            if how == 0:
+                f[r.choice(["description", "opened_at", "status"])] = "x"
+            elif how == 1:  # an empty field goes missing
+                del f[r.choice([k for k, v in f.items() if v is None] or ["priority"])]
+            elif how == 2:
+                f["unexpected"] = None
+            else:  # the same text, as another type
+                k = r.choice([k for k, v in f.items() if v is not None])
+                f[k] = str(f[k]) if not isinstance(f[k], str) else [f[k]]
             con.execute("UPDATE records SET fields=? WHERE id=?", (json.dumps(f), rec))
         else:
             con.execute("INSERT INTO records(entity,external_id,source,version,ref,fields) SELECT entity,external_id,source,version,ref,fields FROM records WHERE id=?", (rec,))
