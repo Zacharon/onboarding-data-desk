@@ -36,7 +36,7 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 
 1. Open the link that `serve` prints. Create the project and add the files with the customer's own row counts.
 2. Review and approve the columns.
-3. **See what a load would change.** Nothing is written. Stop if a number surprises you.
+3. **See what a load would change.** Nothing is written, here or in the new system. Stop if a number surprises you.
 4. **Load.** `serve` starts a worker. You can start more with `python -m desk.worker var-practice --keep-running`.
 5. Answer the held rows and load again until none are left.
 6. Go through [HANDOFF.md](HANDOFF.md) with the customer, then sign off.
@@ -54,13 +54,15 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 |---|---|---|
 | "refused the token" | Expired or wrong token. The project stopped at once, without retrying | [Change the token](#change-the-token) |
 | "DESK_TARGET_TOKEN isn't set" | The worker started without it | Set it, restart, load again |
-| "isn't answering properly" | The vendor failed 6 times in a row, or kept us waiting for 5 minutes. The step was tried up to 5 times | Check the vendor's status page. Then **Load again**. It carries on from there |
-| "refused a whole batch request" | Wrong address, version or permission | Fix the connection. Nothing in that request was saved |
+| "asked us to wait until" | The vendor named a time more than 5 minutes away. Nothing is sent before it | Leave `serve` running. It goes on by itself. If it gave up after 5 such answers, **Load again** later |
+| "isn't answering properly" | The vendor failed 6 times in a row, or for 5 minutes. The step was tried up to 5 times | Check the vendor's status page. Then **Load again**. It carries on from there |
+| "refused a whole batch request" | Wrong address, version or permission | Fix the connection, then **Load again**. The app then finds out whether anything in that request was saved |
 | "worker stopped responding" | The worker died 5 times on one step | Look at its output, fix the cause, **Load again** |
 | Many rate-limit waits | The vendor's limit is lower than our speed | Nothing. It slows down by itself. Run fewer workers if other users notice |
 | A row held under "The new system refused this row" | The vendor said no to that record and gave the reason | Correct it on **Held rows**, or skip it |
 | A row held under "The new system already has this ID" | Someone else created a record with that ID | Ask the customer which is right. The app won't change the other one |
-| The report lists differences | Something changed or lost a record after the load, or the vendor saved it wrongly | Find out who changed it first. **Load again and repair** puts back what the file says |
+| "the project changed while the report was being checked" | Someone answered a row, changed the columns or started a load during the sign-off | Read the new report, then sign off again |
+| The report lists differences | Something changed or lost a record after the load, or the vendor saved it wrongly | Find out who changed it first. **Load again and repair** puts back what the file says. It leaves an extra record alone if the app has no note of creating it |
 | "The new system didn't answer" page | The report couldn't read the records back | Try again when the vendor is up. Nothing was changed |
 | The computer or a worker died | Nothing is lost. The next worker finishes what was sent | Start `serve` again |
 
@@ -75,7 +77,7 @@ Don't edit or delete the databases to clear an error. The list of what was sent 
 
 ## Undo
 
-At the bottom of the Go-live report, under **Take the records back out**, tick **Yes, remove them** and press **Remove records**. The app deletes every record this project created, work orders first. Then it reads everything back to check they are gone. Records it didn't create aren't touched.
+At the bottom of the Go-live report, under **Take the records back out**, tick **Yes, remove all of them** and press **Remove all records**. The app deletes every record this project created, in all its loads and repairs, work orders first. You can't undo only the last load, and a value that a repair changed isn't put back first. Then it reads everything back to check they are gone. Records it didn't create aren't touched.
 
 - Undo also deletes records that someone edited after the load. After people start working in the new system, agree with them first.
 - If a record can't be deleted because something else uses it, undo stops and says so. Fix that in the new system, then press **Finish taking the records out**.

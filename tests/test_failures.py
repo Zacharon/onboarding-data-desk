@@ -1,4 +1,4 @@
-"""Failures found in review: each test here failed before its fix."""
+"""Failures found in review and by the full failure test. Each finding has a test here that failed before its fix. A few tests are extra cover."""
 import json
 import os
 import re
@@ -64,6 +64,7 @@ class LateWorker(Http):
         self.assertEqual(self.held(), {})
 
     def test_an_old_create_already_past_the_last_check_gets_the_first_answer(self):
+        # Extra cover: this already worked.
         waiting = [1]
 
         def late(t, *request):

@@ -6,7 +6,7 @@ When a hospital moves its equipment list into a new system, the spreadsheet has 
 
 **The result so far.** In the sample, 9 of 24 rows are held at the first load. Five answers settle them all, and the final report accounts for every row.
 
-In [a failure test](evals/CHAOS.md), 20,070 made-up rows went to a stand-in vendor API that failed at random, while the worker was killed 31 times. No record was duplicated, missing or silently changed. 40% of the rows were held for a person.
+In [a failure test](evals/CHAOS.md), 20,070 made-up rows went to a stand-in vendor API that failed at random, while the worker was killed 29 times. No record was duplicated, missing or silently changed. 40% of the rows were held for a person.
 
 ## Try it in five minutes
 
@@ -53,12 +53,12 @@ Keep the link private, because it gives access to the app. Scripts and agents ca
 
 By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected. [A stand-in](standin/) fails the way real APIs do, so the hard parts can be tested:
 
-- **An answer gets lost.** Every request is saved with its idempotency key before it is sent. After a timeout or a crash it goes out again with the same key, so nothing is created twice.
-- **The vendor is busy or broken.** The app waits as long as it is told to, or a little longer each time, and gives up after a set number of tries.
+- **An answer gets lost.** Every request is saved with its idempotency key before it is sent. After a timeout or a crash it goes out again with the same key, so nothing is created twice. Until its result is known, nothing can be finished or undone.
+- **The vendor is busy or broken.** The app waits as long as the vendor asks, even if that is hours. If the vendor names no time, it waits a little longer after each try. It gives up after a set number of tries.
 - **The token expired.** It stops at once and says so.
 - **The vendor refuses a row.** That row waits for a person, with the vendor's reason. The rest are loaded.
-- **The vendor saved something else.** The report reads every record back and compares every field. Sign-off is refused until they match.
-- **You want to look first, or go back.** A preview shows what would be created, changed and removed. Undo removes only what this project created.
+- **The vendor saved something else.** The report reads every record back and compares every field, including fields nobody asked for. Sign-off is refused until they match.
+- **You want to look first, or go back.** A preview shows what would be created, changed and removed, and writes nothing. Undo removes every record this project created, in all its loads and repairs. It doesn't bring back earlier values.
 
 [The runbook](docs/RUNBOOK.md) says how to start it and what to do about each failure. [The design note](docs/DESIGN.md) says why it holds and where it doesn't. [The acceptance page](docs/HANDOFF.md) is for the customer to sign.
 
