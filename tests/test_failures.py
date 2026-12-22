@@ -162,6 +162,21 @@ class ExactReport(Http):
         worker.work(self.d.folder)
         self.assertEqual(self.failing(), [])
 
+    def test_a_link_that_is_not_text_is_a_broken_link(self):
+        self.ready(EQUIPMENT, ORDERS)
+        for wrong in (["A"], {"id": "A"}, 1):
+            with self.subTest(wrong):
+                self.d.start_load(BOT, "H", again=True)
+                worker.work(self.d.folder)
+                self.assertEqual(self.failing(), [])
+                fields = {**self.stored("work_orders")["W1"], "asset_tag": wrong}
+                self.vendor.store.con.execute("UPDATE records SET fields=? WHERE id=?", (json.dumps(fields), self.held("work_orders")["W1"]["id"]))
+                report = self.d.report("H")
+                self.assertIn(("different", "W1", ["asset_tag"]), [(x["what"], x["id"], x["fields"]) for x in report["differences"]])
+                self.assertIn("work_orders: every asset_tag points to a loaded record", self.failing())
+                with self.assertRaises(Refused):
+                    self.d.sign_off(ANN, "H", report["digest"])
+
     def test_the_chaos_check_is_as_strict(self):
         self.assertTrue(chaos.same({"a": 1, "b": None}, {"b": None, "a": 1}))
         for have in ({"a": "1", "b": None}, {"a": 1}, {"a": 1, "b": None, "c": None}, {"a": 1.0, "b": None}, {"a": True, "b": None}):

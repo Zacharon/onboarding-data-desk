@@ -637,7 +637,7 @@ class Desk:
             for fld, s in ent["fields"].items():
                 if s.get("ref"):
                     have = {r["key"] for r in held_there.get(s["ref"].split(".")[0], ([], set()))[0]}
-                    lost = sum(1 for r in stored if r["data"].get(fld) and r["data"][fld] not in have)
+                    lost = sum(1 for r in stored if (link := r["data"].get(fld)) and not (isinstance(link, str) and link in have))
                     check(f"{e}: every {fld} points to a loaded record", not lost, f"{lost} broken links")
                 if s["type"] == "money" and m and m["body"]["columns"].get(fld):
                     money[fld] = f"{sum((_amount(r['data'].get(fld)) for r in stored), Decimal(0)):,.2f}"
