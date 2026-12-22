@@ -316,9 +316,10 @@ class App:
                     seen.append(v)
             return " ".join(f"<code>{e(v[:32])}</code>" for v in seen[:3])
         rows = []
-        for k, s in sorted(fields.items(), key=lambda kv: not b["suggested"].get(kv[0], {}).get("check", True)):
+        # Fields nobody found a column for come first, then the unsure ones: a missed column is the easiest mistake to overlook.
+        for k, s in sorted(fields.items(), key=lambda kv: (bool(b["suggested"].get(kv[0], {}).get("column")), not b["suggested"].get(kv[0], {}).get("check", True))):
             sg, c = b["suggested"].get(k, {}), b["columns"].get(k)
-            why = ("Two suggesters agree" if sg and not sg["check"] else f"AI says {sg.get('model') or 'nothing fits'}, name rules say {sg.get('rules') or 'nothing fits'}" if sg.get("model") or m["suggester"].startswith("rules + ") else "From name rules only")
+            why = ("Two suggesters agree" if sg and not sg["check"] else f"AI says {sg.get('model') or 'nothing fits'}, name rules say {sg.get('rules') or 'nothing fits'}" if sg.get("model") or m["suggester"].startswith("rules + ") else "From name rules only" if sg.get("rules") else "No column found by name")
             mark = tag("ok", "Likely") if sg and not sg["check"] else tag("look", "Check")
             extra = ""
             if k in b["dates"]:

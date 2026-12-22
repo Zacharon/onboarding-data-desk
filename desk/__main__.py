@@ -6,16 +6,59 @@ person, so those exist only on the web page (`serve`).
 import argparse
 import json
 import sys
+import tempfile
+import webbrowser
+from pathlib import Path
 
-from . import worker
-from .core import Agent, Desk, Refused
-from .readers import BadFile
+if sys.version_info < (3, 12):  # the page code can't even be read by an older Python
+    sys.exit(f"This needs Python 3.12 or newer. You ran it with {sys.version.split()[0]}.")
+
+from . import worker  # noqa: E402
+from .core import Agent, Desk, Refused  # noqa: E402
+from .readers import BadFile  # noqa: E402
+
+SAMPLE = Path(__file__).resolve().parent.parent / "sample"
+TRIAL = "Cedar Hollow Hospital (made up)"
+
+
+def prepare_trial(folder):
+    """Fill an empty folder with the small sample, up to the point where a person has to decide."""
+    d, me = Desk(folder), Agent("sample")
+    try:
+        d.create(me, TRIAL, as_of="2026-12-01")
+        for entity in ("equipment", "work_orders"):
+            d.add_file(me, TRIAL, entity, SAMPLE / f"{entity}.csv", 12)
+            d.suggest(me, TRIAL, entity)
+    finally:
+        d.close()
+
+
+def try_it(port=0, browser=True):
+    from .web import App
+    with tempfile.TemporaryDirectory(prefix="desk-try-", ignore_cleanup_errors=True) as folder:
+        prepare_trial(folder)
+        app = App(folder, "You", port)
+        print(f"Open this link: {app.link}\n\n"
+              f"Then follow {SAMPLE.parent / 'FIVE_MINUTE_TEST.md'}\n"
+              "It has the customer's answers and says what you should end up with.\n\n"
+              "Press Ctrl+C here to stop. Everything you did is deleted.", flush=True)
+        app.start_worker()
+        if browser:
+            webbrowser.open(app.link)
+        try:
+            app.server.serve_forever()
+        except KeyboardInterrupt:
+            app.server.server_close()
+    return 0
 
 
 def main(argv=None):
     a = argparse.ArgumentParser(prog="python -m desk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--data", default="var", help="folder for the databases (default: var)")
     s = a.add_subparsers(dest="cmd", required=True)
+    c = s.add_parser("try", help="practise on a small made-up hospital; nothing is kept")
+    c.add_argument("--port", type=int, default=0)
+    c.add_argument("--no-browser", action="store_true", help="only print the link")
     c = s.add_parser("create", help="start a project")
     c.add_argument("project")
     c.add_argument("--as-of", help="treat this day as today (YYYY-MM-DD)")
@@ -37,6 +80,8 @@ def main(argv=None):
     c.add_argument("--port", type=int, default=0)
     c.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 only inside a container")
     x = a.parse_args(argv)
+    if x.cmd == "try":
+        return try_it(x.port, not x.no_browser)
     if x.cmd == "serve":
         from .web import App
         app = App(x.data, x.operator, x.port, x.host)

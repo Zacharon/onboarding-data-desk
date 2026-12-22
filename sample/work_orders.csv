@@ -1,0 +1,13 @@
+WO No,Tag No,Problem,Type,Priority,WO Status,Date Opened,Date Closed,Tech,Hrs,Total Cost,Bldg
+CH2001,000041,Battery won't hold charge,Repair,High,Closed,1/14/2026,1/16/2026,Tech 4,1.5,$212.40,Main
+CH2002,000042,Display cracked,Repair,Urgent,Closed,1/22/2026,2/3/2026,Tech 2,2,$640.00,Main
+CH2003,000043,Annual PM,PM,Routine,Closed,2/18/2026,2/19/2026,Tech 4,1,$95.00,Main
+CH2004,000044,Alarm sounding,CM,STAT,Closed,3/17/2026,3/17/2026,Tech 1,3.25,$480.75,Main
+CH2005,000046,Leaking at valve,Repair,High,Closed,3/24/2026,3/27/2026,Tech 7,6,"$1,310.00",Annex
+CH2006,000047,Filter change,PM,Routine,Closed,4/15/2026,4/15/2026,Tech 7,2.5,$188.20,Annex
+CH2007,50,Alarm sounding,Repair,Urgent,Closed,4/28/2026,4/29/2026,Tech 2,0.75,$71.25,Main
+CH2008,000048,Filter change,PM,Low,Closed,2/30/2026,5/19/2026,Tech 7,1.5,$142.00,Main
+CH2009,000049,Caster broken,Repair,Normal,Closed,6/16/2026,6/18/2026,Tech 5,2,$166.00,East Tower
+CH2010,000045,Annual PM,PM,Routine,Closed,7/21/2026,7/22/2026,Tech 1,4,$520.00,East Tower
+CH2011,000048,Leaking at valve,Repair,High,WIP,11/24/2026,,Tech 7,,,Main
+CH2012,000041,Annual PM,PM,Routine,Open,11/30/2026,,N/A,,,Main
