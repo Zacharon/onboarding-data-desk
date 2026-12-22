@@ -186,7 +186,7 @@ class Desk:
             seen = Counter(clean.squash(r[key]).upper() for _, r in rows if not clean.is_blank(r[key]))
             extra = sum(n - 1 for n in seen.values())
             if extra:
-                notes.append(f"{ent['key']}: {extra} repeated values in {key}. A few can be real duplicates; many means it's the wrong column")
+                notes.append(f"{ent['key']}: {extra} repeated value{'s' if extra > 1 else ''} in {key}. A few can be real duplicates; many means it's the wrong column")
         return dates, values, notes
 
     def suggest(self, actor, project, entity, model=None, send_samples=False, ask=None):

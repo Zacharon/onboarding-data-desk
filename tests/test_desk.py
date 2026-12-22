@@ -9,10 +9,12 @@ import threading
 import time
 import unittest
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from desk import clean, jobs, mapping, worker
+from desk.__main__ import TRIAL, prepare_trial
 from desk.core import Agent, Desk, Person, Refused
 from desk.readers import BadFile, read_table
 from desk.target import StaleWrite
@@ -460,7 +462,30 @@ class Queue(Base):
         self.assertEqual([len(self.d.target.records(1, e)) for e in ("equipment", "work_orders")], [n, n])
 
 
+class Forms(HTMLParser):
+    """What a browser would send for each form if the person changed nothing."""
+    def __init__(self, page):
+        super().__init__()
+        self.all, self.name, self.first = [], None, False
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self.all.append((a["action"], {}))
+        elif not self.all:
+            return
+        elif tag == "select":
+            self.name, self.first = a["name"], True
+        elif tag == "option" and (self.first or "selected" in a):
+            self.all[-1][1][self.name], self.first = a["value"], False
+        elif tag == "input" and a.get("name") and a.get("type") != "checkbox":
+            self.all[-1][1][a["name"]] = a.get("value") or ""
+
+
 class Web(Base):
+    base = "/p/" + quote(TRIAL, safe="")
+
     def setUp(self):
         super().setUp()
         self.app = App(self.d.folder, "Ann")
@@ -548,6 +573,61 @@ class Web(Base):
             self.assertIn(self.ask("POST", path, {"x": "1"})[0], (303, 404), path)
         for path in ("/p/H/map/nope", "/p/Nope", "/x"):
             self.assertEqual(self.ask("GET", path)[0], 404, path)
+
+    def send(self, path, change=None, find=None):
+        """In the sample project, open a page, change some answers in one of its forms and send it."""
+        action, fields = next((a, f) for a, f in Forms(self.ask("GET", self.base + path)[1]).all if find is None or find(f))
+        unknown = set(change or {}) - set(fields) - {"do", "row"}
+        self.assertFalse(unknown, "the page has no such question")
+        return self.ask("POST", action, {**fields, **(change or {})})[2]["Location"]
+
+    def load_and_wait(self):
+        self.ask("POST", self.base + "/load", {})
+        for _ in range(400):
+            if not self.d._one("SELECT 1 FROM jobs WHERE state!='done'"):
+                return
+            time.sleep(0.05)
+        self.fail("load never finished")
+
+    def test_the_five_minute_test_page_gives_the_result_it_promises(self):
+        prepare_trial(self.d.folder)
+        page = (ROOT / "FIVE_MINUTE_TEST.md").read_text(encoding="utf-8")
+        self.assertIn("Install date", self.ask("GET", self.base + "/map/equipment")[1])
+        pick = {"col:install_date": "In-Svc Dt", "val:status:loaner": "active", "do": "approve"}
+        self.assertNotEqual(self.send("/map/equipment", pick), self.base, "the first approval should ask for another look")
+        self.assertEqual(self.send("/map/equipment", {"do": "approve"}), self.base)
+        self.assertEqual(self.send("/map/work_orders", {"do": "approve"}), self.base)
+        self.load_and_wait()
+        held = self.d.problems(TRIAL)
+        self.assertIn(f"{len({(x['entity'], x['row_no']) for x in held})} rows held", page)
+        self.assertEqual([x["raw"] for x in held if x["code"] == "no_match" and not x["hint"]], ["000044", "000045", "000049"])
+        shown = self.ask("GET", self.base + "/held")[1]
+        self.assertLess(shown.index("Closest match"), shown.index("<code>000044</code>"), "the five to answer come first")
+
+        def answer(entity, field, row, **change):
+            def find(f):
+                return (f.get("entity"), f.get("field")) == (entity, field) and f.get("row", str(row)) == str(row)
+            where = self.send("/held", {"reason": "Customer confirmed", "row": [row], **change}, find)
+            self.assertIn("saved", where)
+        answer("equipment", "asset_tag", 11)
+        answer("equipment", "purchase_cost", 6, value="$48,000")
+        answer("equipment", "install_date", 5, value="2015-06-10")
+        answer("work_orders", "opened_at", 9, value="2026-02-28")
+        answer("work_orders", "asset_tag", 8)
+        self.load_and_wait()
+        self.assertEqual(self.d.problems(TRIAL), [])
+        report = self.ask("GET", self.base + "/report")[1]
+        for text in ("Ready to go live", "$375,625.00", "$3,825.60"):
+            self.assertIn(text, page)
+            self.assertIn(text, report)
+        self.assertIn("12 rows = 11 loaded + 0 merged + 0 held + 1 skipped", report)
+        self.assertIn("12 rows, 11 loaded and 1 skipped", page)
+        self.assertIn("12 rows = 12 loaded + 0 merged + 0 held + 0 skipped", report)
+
+    def test_the_sample_needs_nothing_installed(self):
+        code = "import sys; sys.modules['openpyxl'] = None; from desk.__main__ import prepare_trial; prepare_trial(sys.argv[1])"
+        r = subprocess.run([sys.executable, "-c", code, str(self.dir / "bare")], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class CommandLine(Base):

@@ -1,17 +1,41 @@
 # Onboarding Data Desk
 
-Review messy equipment and work order spreadsheets before loading them into a local SQLite database. Check suggested column mappings, resolve held rows and inspect the final report. The included generator creates three fictional hospital datasets with deliberate mistakes.
+When a hospital moves its equipment list into a new system, the spreadsheet has mistakes in it. An importer that guesses puts the wrong date or price in the new system, and nobody notices. This one stops at each unclear row and asks a person.
 
-Use synthetic files on a trusted computer. The local link grants access to the app, so keep it private. The default name rules work offline. An optional model can receive column names or sample values. Use only data you have permission to share.
+![The Held rows page. Two rows share tag 000049, and a purchase cost is written as $48k. Each has a place for a decision, a value and a reason.](docs/held-rows.png)
 
-## Run it
+**The result so far:** in the small sample, 9 of 24 rows are held at the first load. Five answers settle all of them, and the final report accounts for every row. That is a made-up hospital, with mistakes chosen by the same author as the rules. No outside person has used the app yet.
 
-Needs Python 3.12 or newer.
+## Try it in five minutes
+
+Needs Git and Python 3.12 or newer. There is nothing else to install.
+
+```
+git clone https://github.com/Zacharon/onboarding-data-desk
+cd onboarding-data-desk
+python -m desk try
+```
+
+On a Mac or Linux, use `python3`. Your browser opens on the sample hospital, and everything you do is deleted when you stop the app. [FIVE_MINUTE_TEST.md](FIVE_MINUTE_TEST.md) has the customer's answers and what you should end up with. If you have never seen this app, following that page and telling us where you got stuck is the most useful help there is.
+
+## Use your own files
+
+Excel files need one extra package. CSV files don't.
+
+Windows:
 
 ```
 python -m venv .venv
 .venv\Scripts\python -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python -m desk serve --operator "Your name"
+```
+
+Mac or Linux:
+
+```
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements.txt
+.venv/bin/python -m desk serve --operator "Your name"
 ```
 
 Open the link it prints. Then:
@@ -21,11 +45,13 @@ Open the link it prints. Then:
 3. Load, answer the questions about held rows, and load again.
 4. Read the go-live report. You can sign off once every check passes.
 
-To try it with made-up hospitals, run `.venv\Scripts\python -m evals.make_hospital fixtures/hospitals` first and use the files it writes.
+For larger made-up files, run `python -m evals.make_hospital fixtures/hospitals` with the Python from `.venv`. It writes three hospitals with deliberate mistakes.
+
+The link gives access to the app, so keep it private, and use a computer you trust. The default name rules work offline. Use only data you have permission to share.
 
 ### For agents and scripts
 
-`python -m desk --help` lists the commands: `create`, `add`, `suggest`, `load`, `work`, `held` and `report`. They print JSON. Approving columns, answering held rows, undoing a load and signing off exist only on the web page.
+`python -m desk --help` lists the commands. The ones for scripts are `create`, `add`, `suggest`, `load`, `work`, `held` and `report`, and they print JSON. Approving columns, answering held rows, undoing a load and signing off exist only on the web page.
 
 `suggest --model claude-sonnet-5-5` adds an AI suggestion through the Claude command line. Only column names are sent. Add `--send-samples` to also send up to four values per column.
 
@@ -43,11 +69,10 @@ To try it with made-up hospitals, run `.venv\Scripts\python -m evals.make_hospit
 | Two rows with one tag that differ anywhere, even in a column that isn't moved | Holds both and names the columns |
 | Merged cells, hidden Excel rows with data, a second sheet with data, unsaved formulas, or a line break that splits a row | Refuses the file and says where to look |
 
-
 ## Checks and limits
 
-The link works for the entire server session. There are no individual user accounts. Anyone with full access to the computer can bypass the review steps, including an agent running under your account. The action log has no dedicated page. No outside user or screen reader testing has been done.
+The "new system" here is a local SQLite database, not a real hospital product. The link works for the entire server session. There are no individual user accounts. Anyone with full access to the computer can bypass the review steps, including an agent running under your account. The action log has no dedicated page. No outside person has used it, and it hasn't been tested with a screen reader.
 
-Run `python -m unittest discover -s tests` in the activated environment. The demo uses English and US dollars. It can miss plausible mistakes such as a date typed a year off. The generator and cleaning rules share an author. Passing these tests does not establish accuracy on real customer data.
+Run `python -m unittest discover -s tests` with the Python from `.venv`. One of the tests walks through FIVE_MINUTE_TEST.md and checks the numbers it promises. The demo uses English and US dollars. It can miss plausible mistakes such as a date typed a year off. The generator and cleaning rules share an author. Passing these tests does not establish accuracy on real customer data.
 
 Zacharon directed this project. AI wrote the code and tests.

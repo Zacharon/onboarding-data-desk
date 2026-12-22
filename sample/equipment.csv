@@ -1,0 +1,13 @@
+Tag No,Description,Equipment Type,Mfr,Model No.,S/N,Dept,Bldg,Rm,In-Svc Dt,Purchase Price,PM Freq,Last PM,Status
+000041,Infusion Pump A12,Infusion Pump,Baxter,Sigma Spectrum,BA4410923,ICU,Main,214,3/18/2019,"$2,850.00",12 months,6/22/2026,Active
+000042,Patient Monitor B3,Patient Monitor,Philips,IntelliVue MX450,PH8821406,ICU,Main,216,11/27/2020,"6,400.00",12,5/14/2026,In Use
+000043,Defibrillator C7,Defibrillator,Zoll,R Series,ZO1190385,Emergency,Main,118,7/30/2018,"$11,975.00",Semi-Annual,8/19/2026,Loaner
+000044,Ventilator A2,Ventilator,Draeger,Evita V500,DR5527310,ICU,Main,220,June 2015,"$31,200.00",6 months,9/25/2026,Active
+000045,Autoclave F1,Autoclave,Steris,AMSCO 400,ST3048817,Surgery,East Tower,305,2/16/2017,$48k,Quarterly,10/21/2026,Active
+000046,Boiler G2,Boiler,Cleaver-Brooks,CBEX-2W,CL7702154,Facilities,Annex,B10,9/28/2009,"$72,500.00",12,8/31/2026,Active
+000047,Emergency Generator H1,Emergency Generator,Caterpillar,C32,CA6619042,Facilities,Annex,B12,4/23/2012,"$158,000.00",3,11/17/2026,Active
+000048,Air Handler D4,Air Handler,Trane,CSAA,TR2095561,Facilities,Main,R02,10/19/2014,"$26,300.00",6,7/29/2026,OOS
+000049,Bed E21,Bed,Hillrom,Centrella,HI9934078,Surgery,East Tower,312,1/25/2022,"$9,150.00",Annual,2/24/2026,Active
+000049,Fire Door D9,Fire Door,Ceco,Colorstyle,CE1407726,Facilities,East Tower,300,5/13/2016,"$1,980.00",Annual,3/26/2026,Active
+000050,Infusion Pump A19,Infusion Pump,Baxter,Sigma Spectrum,BA4411570,Emergency,Main,122,3/18/2019,"$2,850.00",12 months,6/23/2026,Active
+000051,Patient Monitor B8,Patient Monitor,Philips,IntelliVue MX450,PH8821519,Emergency,Main,124,11/27/2020,"$6,400.00",12,N/A,Disposed
