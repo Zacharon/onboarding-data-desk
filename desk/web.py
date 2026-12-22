@@ -10,6 +10,7 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 from email.parser import BytesParser
 from email.policy import HTTP
 from http.cookies import SimpleCookie
@@ -306,7 +307,9 @@ class App:
             if not (self.worker and self.worker.is_alive()):
                 self.start_worker()
             total = sum(states.values())
-            load = f"<section><h2>{'Taking the records out' if undoing else 'Loading'}</h2><p role=status>{states.get('done', 0)} of {total} steps done. This page updates by itself.</p></section>"
+            late = d._one("SELECT error FROM jobs WHERE project_id=? AND state='queued' AND error IS NOT NULL AND run_after>? ORDER BY run_after DESC", p["id"], time.time() + 60)
+            wait = f"<p>Waiting: {e(late['error'].split(': ', 1)[-1])}.</p>" if late else ""
+            load = f"<section><h2>{'Taking the records out' if undoing else 'Loading'}</h2><p role=status>{states.get('done', 0)} of {total} steps done. This page updates by itself.</p>{wait}</section>"
         elif ready:
             msg = f"<p>{held:,} rows are held. <a href='{base}/held'>Answer the questions</a>, then load again.</p>" if held else ""
             if states.get("failed"):

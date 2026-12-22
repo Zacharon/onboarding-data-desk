@@ -22,11 +22,22 @@ class TargetError(Exception):
 
 
 class Unavailable(TargetError):
-    """It may work later, so the job is tried again."""
+    """It may work later, so the job is tried again, but not before the time the vendor gave, if it gave one."""
+
+    def __init__(self, message, not_before=0):
+        super().__init__(message)
+        self.not_before = not_before
 
 
 class Stopped(TargetError):
     """Trying again won't help until a person changes something."""
+
+
+def differing(want, have):
+    """Names of the fields that aren't exactly the same: a missing field isn't an empty one, 1 isn't "1", and an extra field counts."""
+    def text(fields, k):
+        return json.dumps(fields[k], sort_keys=True) if k in fields else None
+    return [k for k in [*want, *(k for k in have if k not in want)] if text(want, k) != text(have, k)]
 
 
 def open_target(folder):
@@ -44,7 +55,7 @@ def open_target(folder):
 
 
 class Target:
-    remote, where, run = False, "a practice system on this computer", None
+    remote, where, run, recording = False, "a practice system on this computer", None, True
 
     def __init__(self, path):
         self.con = sqlite3.connect(path, timeout=30, isolation_level=None)
@@ -84,6 +95,10 @@ class Target:
     def read(self, project_id, entity):
         """Everything the new system holds: this project's records, and the IDs of records it didn't create."""
         return self.records(project_id, entity), set()
+
+    def removals(self, project_id, entity, keep, stored):
+        """Which of the stored records a load that keeps these IDs would remove."""
+        return [r for r in stored if r["key"] not in keep]
 
     def records(self, project_id, entity=None):
         q, a = "SELECT * FROM records WHERE project_id=?", [project_id]

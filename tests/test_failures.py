@@ -37,6 +37,135 @@ def answers(fake, path_end="/batch"):
     return mock.patch.object(HttpTarget, "_once", lambda t, path, body, key: fake(t, path, body, key) if path.endswith(path_end) else ONCE(t, path, body, key))
 
 
+class LateWorker(Http):
+    def replaced(self):
+        """A newer worker loads the same chunk, and then everything is undone."""
+        other = Desk(self.d.folder)
+        try:
+            other.target.put_chunk(1, "equipment:2", 6, [ROW])
+            other.target.remove_project(1, 9, ["equipment"])
+        finally:
+            other.close()
+        self.assertEqual(self.held(), {})
+
+    def test_an_old_create_is_not_sent_after_undo(self):
+        """The worker stops after saving the request and before sending it, for longer than the vendor remembers keys."""
+        t, deliver = self.d.target, self.d.target._deliver
+
+        def late(*a, **kw):
+            t._deliver = deliver
+            t.con.execute("UPDATE outbox SET at=at-?", (http_target.KEY_LIFE + 60,))
+            self.replaced()
+            self.vendor.store.con.execute("DELETE FROM answers")
+            return deliver(*a, **kw)
+        t._deliver = late
+        with self.assertRaises(StaleWrite):
+            t.put_chunk(1, "equipment:2", 5, [ROW])
+        self.assertEqual(self.held(), {})
+
+    def test_an_old_create_already_past_the_last_check_gets_the_first_answer(self):
+        waiting = [1]
+
+        def late(t, *request):
+            if waiting:
+                waiting.clear()
+                self.replaced()
+            return ONCE(t, *request)
+        with answers(late), self.assertRaises(StaleWrite):
+            self.d.target.put_chunk(1, "equipment:2", 5, [ROW])
+        self.assertEqual((self.held(), self.ever_created()), ({}, 1))
+
+    def test_a_request_too_old_to_trust_its_key_is_not_sent(self):
+        t, deliver = self.d.target, self.d.target._deliver
+
+        def late(*a, **kw):
+            t._deliver = deliver
+            t.con.execute("UPDATE outbox SET at=at-?", (http_target.KEY_LIFE + 60,))
+            with mock.patch.object(http_target.time, "time", lambda real=time.time: real() + http_target.KEY_LIFE + 60):
+                return deliver(*a, **kw)
+        t._deliver = late
+        with self.assertRaises(Unavailable):
+            t.put_chunk(1, "equipment:2", 5, [ROW])
+        self.assertEqual((self.writes(), len(self.outbox())), (0, 1))
+        self.assertEqual(t.put_chunk(1, "equipment:2", 6, [ROW]), {})
+        self.assertEqual((self.ever_created(), self.outbox()), (1, []))
+
+    def outbox(self):
+        return self.d.target.con.execute("SELECT * FROM outbox").fetchall()
+
+    def test_undo_waits_until_an_old_write_is_settled(self):
+        t = self.d.target
+        with mock.patch.object(HttpTarget, "tries", 1):
+            for fault, end in (("error_before_commit", "/batch"), ("error_before_commit", "/lookup")):
+                self.vendor.next = ["error_before_commit"]
+                if not self.outbox():
+                    with self.assertRaises(Unavailable):
+                        t.put_chunk(1, "equipment:2", 5, [ROW])
+                    t.con.execute("UPDATE outbox SET at=at-?", (http_target.KEY_LIFE + 60,))
+                with answers(lambda *a: (503, None, b"{}"), end), self.assertRaises(Unavailable):
+                    t.remove_project(1, 9, ["equipment"])
+                self.assertEqual(len(self.outbox()), 1, "nothing may be forgotten while its result is unknown")
+        self.vendor.next = []
+        t.remove_project(1, 9, ["equipment"])
+        self.assertEqual((self.held(), self.outbox()), ({}, []))
+
+    def test_two_workers_overlap_and_the_paused_one_finishes_late(self):
+        self.ready(EQUIPMENT, ORDERS)
+        self.d.start_load(BOT, "H")
+        paused, go, old = threading.Event(), threading.Event(), []
+
+        def late(t, *request):
+            if threading.current_thread() in old and not paused.is_set():
+                paused.set()
+                go.wait(60)
+            return ONCE(t, *request)
+        with mock.patch.object(worker, "Heartbeat", lambda *a: nullcontext()), answers(late):
+            old.append(threading.Thread(target=worker.work, args=(self.d.folder, "old", 1.0)))
+            old[0].start()
+            try:
+                self.assertTrue(paused.wait(30))
+                worker.work(self.d.folder, "new")
+                self.assertEqual((self.ever_created(), self.failing()), (5, []))
+                self.assertTrue(old[0].is_alive(), "the old worker must still be in the middle of its request")
+            finally:
+                go.set()
+                old[0].join(60)
+        self.assertFalse(old[0].is_alive())
+        self.assertEqual((self.ever_created(), self.failing()), (5, []))
+        self.assertEqual({r["state"] for r in self.d._all("SELECT state FROM jobs")}, {"done"})
+        self.assertGreater(self.d.report("H")["run"]["steps_repeated"], 0)
+
+
+class VendorWords(Http):
+    def test_a_token_that_looks_like_a_code_is_never_kept(self):
+        token = "madeupfortests"
+        self.vendor.token = token
+        with mock.patch.dict(os.environ, {"DESK_TARGET_TOKEN": token}):
+            self.d.close()
+            self.d = Desk(self.d.folder)
+            self.addCleanup(self.d.close)
+            self.ready(EQUIPMENT)
+            error = {"code": token, "field": token, "message": f"no {token} here"}
+
+            def rows(t, path, body, key):
+                n = len(json.loads(body)["operations"])
+                return 200, None, json.dumps({"results": [{"status": "error", "error": error}] * n}).encode()
+            replies = [lambda *a: (400, None, json.dumps({"error": error}).encode()), rows,
+                       lambda t, path, body, key: (200, None, json.dumps({"results": [{"status": token}] * len(json.loads(body)["operations"])}).encode())]
+            test_desk.Web.start(self)
+            pages = ""
+            for reply in replies:
+                with answers(reply), mock.patch.object(jobs, "MAX_ATTEMPTS", 1):
+                    self.d.start_load(BOT, "H", again=True) if self.d._all("SELECT * FROM jobs") else self.d.start_load(BOT, "H")
+                    once(self)
+                pages += test_desk.Web.ask(self, "GET", "/p/H")[1] + json.dumps(self.d.problems("H"), default=str)
+            self.d.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertNotIn(token, pages)
+            for f in self.d.folder.rglob("*"):
+                if f.is_file():
+                    self.assertNotIn(token.encode(), f.read_bytes(), f.name)
+
+
 class Stopping(Http):
     def test_a_worker_that_lost_its_job_cannot_stop_the_project(self):
         self.ready(EQUIPMENT, ORDERS)
@@ -62,6 +191,65 @@ class Stopping(Http):
         with mock.patch.object(Desk, "run_job", refused):
             once(self)
         self.assertNotIn("failed", {r["state"] for r in self.d._all("SELECT state FROM jobs")})
+
+
+class Waiting(Http):
+    def test_nothing_is_sent_before_the_time_the_vendor_gave(self):
+        self.ready(EQUIPMENT, ORDERS)
+        self.d.start_load(BOT, "H")
+        sent = []
+
+        def limited(t, *request):
+            sent.append(request)
+            return 429, "3600", b"{}"
+        with mock.patch.object(HttpTarget, "_once", limited):
+            once(self)
+            self.assertEqual(len(sent), 1)
+            queued = [r["run_after"] for r in self.d._all("SELECT run_after FROM jobs WHERE state='queued'")]
+            self.assertTrue(queued and min(queued) > time.time() + 3500, queued)
+            other = Desk(self.d.folder)  # the time outlives the worker that heard it
+            with self.assertRaises(Unavailable):
+                other.target.read(1, "equipment")
+            other.close()
+            self.assertEqual((len(sent), self.waits), (1, []))
+        with mock.patch.object(HttpTarget, "_once", limited), mock.patch.object(http_target.time, "time", lambda real=time.time: real() + 3700):
+            with self.assertRaises(Unavailable):
+                self.d.target.read(1, "equipment")
+        self.assertEqual(len(sent), 2)
+
+    def test_repeated_failures_are_named_even_with_a_time_to_wait(self):
+        with mock.patch.object(HttpTarget, "_once", lambda *a: (503, "1", b"{}")), self.assertRaises(Unavailable) as e:
+            self.d.target.read(1, "equipment")
+        self.assertIn("isn't answering properly", str(e.exception))
+        self.assertGreater(e.exception.not_before, time.time())
+
+    def test_the_page_says_when_a_load_will_go_on(self):
+        self.ready(EQUIPMENT, ORDERS)
+        self.d.start_load(BOT, "H")
+        with mock.patch.object(HttpTarget, "_once", lambda *a: (429, "3600", b"{}")):
+            once(self)
+        with mock.patch("desk.worker.work"):
+            test_desk.Web.start(self)
+        self.assertRegex(test_desk.Web.ask(self, "GET", "/p/H")[1], r"asked us to wait until 20\d\d-\d\d-\d\d \d\d:\d\d UTC")
+
+    def test_a_refusal_that_is_not_json_is_final(self):
+        t = self.d.target
+        for status in (400, 404, 413, 422):
+            with self.subTest(status):
+                n, row = [], {**ROW, "key": f"K{status}"}
+                with answers(lambda *a: n.append(1) or (status, None, b"<html>no</html>")), self.assertRaises(http_target.RefusedRequest):
+                    t.put_chunk(status, "equipment:2", 5, [row])
+                self.assertEqual(len(n), 1)
+                self.assertEqual(t.con.execute("SELECT COUNT(*) FROM outbox WHERE project_id=?", (status,)).fetchone()[0], 1, "something in between answered, so the write stays open")
+                self.assertEqual(t.put_chunk(status, "equipment:2", 6, [row]), {})
+
+    def test_an_ok_that_is_not_an_object_is_tried_again(self):
+        for i, raw in enumerate((b"[]", b"<html>", b"null")):
+            with self.subTest(raw):
+                n = []
+                with answers(lambda t, *request: (200, None, raw) if not n.append(1) and len(n) == 1 else ONCE(t, *request)):
+                    self.assertEqual(self.d.target.put_chunk(i + 1, "equipment:2", 5, [{**ROW, "key": f"K{i}"}]), {})
+                self.assertEqual((len(n), self.ever_created()), (2, i + 1))
 
 
 if __name__ == "__main__":

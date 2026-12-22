@@ -19,12 +19,15 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from .target import StaleWrite, Stopped, Unavailable
+from .target import StaleWrite, Stopped, Unavailable, differing
 
 BATCH = 100
 TRIES = 6  # failures of one request before the job goes back to the queue
 PATIENCE = 300  # seconds one request may spend waiting, rate limits included
 KEY_LIFE = 12 * 3600  # assume the vendor forgets idempotency keys after this long
+DAY = 24 * 3600
+WORDS = ("created", "updated", "deleted", "conflict", "not_processed",
+         "token_expired", "not_found", "rate_limited", "internal", "bad_request", "key_reused", "in_use", "over_limit", "unknown_equipment")
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS about(name TEXT PRIMARY KEY, value TEXT);
@@ -38,7 +41,15 @@ CREATE INDEX IF NOT EXISTS requests_by_run ON requests(project_id,run);
 
 
 class RefusedRequest(Stopped):
-    """The vendor turned a whole request down, so nothing in it was carried out."""
+    """A whole request was turned down. `definite` means the vendor itself said so, so nothing in it was carried out."""
+
+    def __init__(self, message, definite):
+        super().__init__(message)
+        self.definite = definite
+
+
+class AlreadyDone(StaleWrite):
+    """Another worker already finished the request this one was about to send."""
 
 
 class InUse(Stopped):
@@ -46,7 +57,7 @@ class InUse(Stopped):
 
 
 class HttpTarget:
-    remote, run, tries, patience, sleep = True, None, TRIES, PATIENCE, staticmethod(time.sleep)
+    remote, run, recording, tries, patience, sleep = True, None, True, TRIES, PATIENCE, staticmethod(time.sleep)
 
     def __init__(self, folder, url, token="", timeout=30.0):
         self.folder, self.timeout = Path(folder), timeout
@@ -86,6 +97,11 @@ class HttpTarget:
             self.http.close()
             self.http = None
 
+    def _current(self, pid, chunk, token):
+        seen = self.con.execute("SELECT MAX(token) FROM fences WHERE project_id=? AND (chunk IN (?,'*') OR ?='*')", (pid, chunk, chunk)).fetchone()[0]
+        if seen and token < seen:
+            raise StaleWrite(f"{chunk}: token {token} is older than {seen}")
+
     def _tx(self, fn, fence=None):
         """Run fn in one local transaction. With fence=(project, chunk, token), only if no newer worker has been here."""
         c = self.con
@@ -93,9 +109,7 @@ class HttpTarget:
         try:
             if fence:
                 pid, chunk, token = fence
-                seen = c.execute("SELECT MAX(token) FROM fences WHERE project_id=? AND (chunk IN (?,'*') OR ?='*')", (pid, chunk, chunk)).fetchone()[0]
-                if seen and token < seen:
-                    raise StaleWrite(f"{chunk}: token {token} is older than {seen}")
+                self._current(pid, chunk, token)
                 c.execute("INSERT INTO fences VALUES(?,?,?) ON CONFLICT DO UPDATE SET token=excluded.token", (pid, chunk, token))
             out = fn()
             c.execute("COMMIT")
@@ -118,33 +132,44 @@ class HttpTarget:
         r = self.http.getresponse()
         return r.status, r.headers.get("Retry-After"), r.read()
 
-    def _call(self, pid, entity, call, path, body=None, key=None):
-        """Send one request until the answer is definite, and give up only in a way that is safe to resume."""
+    def _call(self, pid, entity, call, path, body=None, key=None, ready=None):
+        """Send one request until the answer is definite, and give up only in a way that is safe to resume.
+
+        `ready` runs just before every try and raises if this worker may no longer send.
+        """
         if not self._token:
             raise Stopped("DESK_TARGET_TOKEN isn't set where the worker runs. Set it, then load again")
+        row = self.con.execute("SELECT value FROM about WHERE name='next_allowed'").fetchone()
+        early = float(row["value"]) - time.time() if row else 0
+        if early > self.patience:
+            raise _told_to_wait(float(row["value"]))
+        if early > 0:
+            self.sleep(early)
         failures, tries, began = 0, 0, time.monotonic()
         while True:
+            if ready:
+                ready()
             tries, start, status, after, answer = tries + 1, time.monotonic(), None, None, None
             try:
                 status, after, raw = self._once(path, body, key)
+                outcome = _outcome(status)
                 answer = json.loads(raw)
-                outcome = ("ok" if status == 200 else "rate_limited" if status == 429 else "token_refused" if status in (401, 403)
-                           else "server_error" if status >= 500 or status in (408, 409, 425) else "refused")
             except TimeoutError:
                 outcome = "timeout"
             except (OSError, http.client.HTTPException):
                 outcome = "dropped"
-            except ValueError:  # an error page from something in between isn't JSON
-                outcome = {429: "rate_limited", 401: "token_refused", 403: "token_refused"}.get(status, "unreadable")
+            except ValueError:  # an error page from something in between isn't JSON, but its status still counts
+                outcome = _outcome(status) if status else "unreadable"
+            if outcome == "ok" and not isinstance(answer, dict):
+                outcome = "unreadable"
             ms = round((time.monotonic() - start) * 1000)
             if outcome != "ok":
                 self._hang_up()
-            wait, final = 0.0, outcome in ("ok", "token_refused", "refused")
+            wait, asked, final = 0.0, _seconds(after), outcome in ("ok", "token_refused", "refused")
             if not final:
                 failures += outcome != "rate_limited"
                 wait = min(8, 0.25 * 2 ** min(tries, 6)) * random.uniform(0.5, 1)
-                if outcome == "rate_limited":
-                    wait = max(wait, _seconds(after) * random.uniform(1, 1.1))
+                wait = max(wait, asked * random.uniform(1, 1.1))
                 final = failures >= self.tries or time.monotonic() - began + wait > self.patience
                 wait = 0.0 if final else wait
             self._note(pid, entity, call, key, tries, status, outcome, ms, wait, answer)
@@ -153,13 +178,21 @@ class HttpTarget:
             if outcome == "token_refused":
                 raise Stopped(f"the new system refused the token (HTTP {status}). Put a working one in DESK_TARGET_TOKEN, restart, then load again")
             if outcome == "refused":
-                raise RefusedRequest(f"the new system refused a whole {call} request (HTTP {status}, {_code(answer)}). The connection needs fixing, not the data")
+                raise RefusedRequest(f"the new system refused a whole {call} request (HTTP {status}, {_code(answer)}). The connection needs fixing, not the data", isinstance(answer, dict))
+            until = time.time() + asked if asked else 0
+            if final and asked:
+                if self.recording:  # kept on disk, so that no other worker asks sooner
+                    self.con.execute("INSERT INTO about VALUES('next_allowed',?) ON CONFLICT DO UPDATE SET value=excluded.value", (repr(until),))
+                if failures < self.tries:
+                    raise _told_to_wait(until)
             if final:
-                raise Unavailable(f"the new system isn't answering properly (last result: {outcome.replace('_', ' ')}, {tries} tries)")
+                raise Unavailable(f"the new system isn't answering properly (last result: {outcome.replace('_', ' ')}, {tries} tries)", until)
             self.sleep(wait)
 
     def _note(self, pid, entity, call, key, tries, status, outcome, ms, wait, answer):
-        """Record the request. Counts and codes only: no IDs from the file, no cell values, no token."""
+        """Record the request. Counts and codes only: no IDs from the file, no cell values, no token. A dry run records nothing."""
+        if not self.recording:
+            return
         self.con.execute("INSERT INTO requests(project_id,run,outcome,try,ms,wait) VALUES(?,?,?,?,?,?)", (pid, self.run, outcome, tries, ms, wait))
         line = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "project": pid, "run": self.run, "call": call, "entity": entity,
                 "key": key, "try": tries, "status": status, "outcome": outcome, "ms": ms, "wait_s": round(wait, 2)}
@@ -179,16 +212,26 @@ class HttpTarget:
 
     # ---- the outbox --------------------------------------------------------------
     def _send(self, pid, chunk, token, entity, ops):
-        key, body = uuid.uuid4().hex, json.dumps({"operations": ops}, sort_keys=True)
-        self._tx(lambda: self.con.execute("INSERT INTO outbox VALUES(?,?,?,?,?,?)", (key, pid, chunk, entity, body, time.time())), (pid, chunk, token))
-        return self._deliver(pid, chunk, entity, key, body)
+        fence, r = (pid, chunk, token), {"key": uuid.uuid4().hex, "chunk": chunk, "entity": entity, "body": json.dumps({"operations": ops}, sort_keys=True), "at": time.time()}
+        self._tx(lambda: self.con.execute("INSERT INTO outbox VALUES(?,?,?,?,?,?)", (r["key"], pid, chunk, entity, r["body"], r["at"])), fence)
+        return self._deliver(fence, r, r["at"])
 
-    def _deliver(self, pid, chunk, entity, key, body):
-        path = f"/v1/{quote(entity)}/batch"
+    def _deliver(self, fence, r, since):
+        """Send a saved request and record its answer. Its key can be trusted from `since` until KEY_LIFE later."""
+        pid, chunk, entity, key, body = fence[0], r["chunk"], r["entity"], r["key"], r["body"]
+
+        def ready():
+            # A worker can be paused for hours between saving a request and sending it, so look again each time.
+            self._current(*fence)
+            if not self.con.execute("SELECT 1 FROM outbox WHERE key=?", (key,)).fetchone():
+                raise AlreadyDone("another worker finished this request")
+            if time.time() - since > KEY_LIFE:
+                raise Unavailable("a saved request is too old to send as it is. The next try looks up what it did first")
         try:
-            results = self._call(pid, entity, "batch", path, body, key).get("results")
-        except RefusedRequest:
-            self.con.execute("DELETE FROM outbox WHERE key=?", (key,))
+            results = self._call(pid, entity, "batch", f"/v1/{quote(entity)}/batch", body, key, ready).get("results")
+        except RefusedRequest as x:
+            if x.definite:
+                self.con.execute("DELETE FROM outbox WHERE key=?", (key,))
             raise
         ops = json.loads(body)["operations"]
         if not isinstance(results, list) or len(results) != len(ops):
@@ -208,14 +251,35 @@ class HttpTarget:
     def _own(self, pid, entity, key, vendor_id, chunk, stale=0):
         self.con.execute("INSERT INTO ledger VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET chunk=excluded.chunk,stale=excluded.stale", (pid, entity, key, vendor_id, chunk, stale))
 
-    def _settle(self, pid, chunk="*"):
-        """Finish what an earlier worker sent and never heard back about. For '*', that is everything in the project."""
+    def _settle(self, pid, chunk, token):
+        """Finish what an earlier worker sent and never heard back about. For '*', that is everything in the project.
+
+        Nothing is dropped while its result is unknown: without an answer this raises, and the load or the undo waits.
+        """
+        fence = (pid, chunk, token)
         for r in self.con.execute("SELECT * FROM outbox WHERE project_id=? AND (chunk IN (?,'*') OR ?='*') ORDER BY at", (pid, chunk, chunk)).fetchall():
-            if time.time() - r["at"] > KEY_LIFE:
-                # Too old to trust the key. Looking each ID up before a create finds whatever did land.
-                self.con.execute("DELETE FROM outbox WHERE key=?", (r["key"],))
-            else:
-                self._deliver(pid, r["chunk"], r["entity"], r["key"], r["body"])
+            try:
+                since = r["at"]
+                if time.time() - since > KEY_LIFE:
+                    since = time.time()
+                    if self._landed(fence, r):
+                        continue
+                self._deliver(fence, r, since)
+            except AlreadyDone:
+                continue
+
+    def _landed(self, fence, r):
+        """The vendor may have forgotten this key, so look for what the request would have created. If any of it is there, the vendor has already dealt with the request."""
+        made = {op["external_id"]: op["source"] for op in json.loads(r["body"])["operations"] if op["op"] == "create"}
+        found = [x for mine, _ in self._lookup(fence[0], r["entity"], sorted(made)).values() for x in mine if x["source"] == made[x["external_id"]]]
+
+        def go():
+            for x in found:
+                self._own(fence[0], r["entity"], x["external_id"], x["id"], r["chunk"])
+            self.con.execute("DELETE FROM outbox WHERE key=?", (r["key"],))
+        if found:
+            self._tx(go, fence)
+        return bool(found)
 
     # ---- the same methods as Target ------------------------------------------------
     def _tag(self, pid):
@@ -234,7 +298,7 @@ class HttpTarget:
         """Create or update these rows. Old records of this chunk are only marked, and `tidy` removes them last."""
         pid, entity, fence, refused, todo, stuck = project_id, chunk.rsplit(":", 1)[0], (project_id, chunk, token), {}, rows, 0
         self._tx(lambda: None, fence)
-        self._settle(pid, chunk)
+        self._settle(pid, chunk, token)
         while todo:
             found, ops, by_key, again = self._lookup(pid, entity, [r["key"] for r in todo]), [], {r["key"]: r for r in todo}, []
             own = []
@@ -246,7 +310,7 @@ class HttpTarget:
                     refused[r["row_no"]] = (None, "already_there", "the new system already has a record with this ID that this load didn't create, so it was left alone")
                 elif not mine:
                     ops.append({"op": "create", "external_id": r["key"], "source": source, "fields": r["data"]})
-                elif mine[0]["source"] != source or _differs(r["data"], mine[0]["fields"]):
+                elif mine[0]["source"] != source or differing(r["data"], mine[0]["fields"]):
                     ops.append({"op": "update", "id": mine[0]["id"], "version": mine[0]["version"], "external_id": r["key"], "source": source, "fields": r["data"]})
                 else:
                     own.append((pid, entity, r["key"], mine[0]["id"], chunk))
@@ -257,7 +321,7 @@ class HttpTarget:
                     r = by_key[op["external_id"]]
                     if res["status"] == "error":
                         x = res.get("error") or {}
-                        refused[r["row_no"]] = (x.get("field"), "vendor_rejected", f"the new system refused this row: {self._clean(x.get('message')) or 'it gave no reason'}")
+                        refused[r["row_no"]] = (next((k for k in r["data"] if k == x.get("field")), None), "vendor_rejected", f"the new system refused this row: {self._clean(x.get('message')) or 'it gave no reason'}")
                     elif res["status"] not in ("created", "updated"):  # not processed, or changed since we looked
                         again.append(r)
             stuck = stuck + 1 if len(again) == len(todo) else 0
@@ -267,11 +331,24 @@ class HttpTarget:
         keep = {r["key"] for r in rows if r["row_no"] not in refused}
 
         def mark():
-            for r in self.con.execute("SELECT key,vendor_id FROM ledger WHERE project_id=? AND chunk=?", (pid, chunk)).fetchall():
-                if r["key"] not in keep:
-                    self.con.execute("UPDATE ledger SET stale=1 WHERE project_id=? AND entity=? AND vendor_id=?", (pid, entity, r["vendor_id"]))
+            for i in self._unwanted(pid, entity, keep, chunk):
+                self.con.execute("UPDATE ledger SET stale=1 WHERE project_id=? AND entity=? AND vendor_id=?", (pid, entity, i))
         self._tx(mark, fence)
         return refused
+
+    def _unwanted(self, pid, entity, keep, chunk=None):
+        """Vendor IDs of records this project made whose own ID isn't kept any more. Repair and the dry run both use this."""
+        return {r["vendor_id"] for r in self.con.execute("SELECT key,vendor_id FROM ledger WHERE project_id=? AND entity=? AND (chunk=? OR ? IS NULL)", (pid, entity, chunk, chunk))
+                if r["key"] not in keep}
+
+    def removals(self, project_id, entity, keep, stored):
+        """Which of the stored records a load that keeps these IDs would remove: the unwanted ones, and spare copies."""
+        old, seen, out = self._unwanted(project_id, entity, keep), set(), []
+        for r in stored:
+            if r["id"] in old or r["key"] in keep and r["key"] in seen:
+                out.append(r)
+            seen.add(r["key"])
+        return out
 
     def _clean(self, text):
         """A vendor's words, for the page. Some vendors repeat the token back."""
@@ -282,7 +359,7 @@ class HttpTarget:
         """Delete records no longer wanted, last kind first, because work orders point to equipment."""
         pid, removed = project_id, 0
         self._tx(lambda: None, (pid, "*", token))
-        self._settle(pid)
+        self._settle(pid, "*", token)
         for entity in reversed(order):
             while True:
                 old = {r["vendor_id"]: r["key"] for r in self.con.execute(
@@ -333,7 +410,7 @@ class HttpTarget:
         """Undo: delete every record this project created, then read all pages back to prove it."""
         pid, removed = project_id, 0
         self._tx(lambda: None, (pid, "*", token))
-        self._settle(pid)  # before marking: this can add records to the ledger
+        self._settle(pid, "*", token)  # before marking: this can add records to the ledger
         self._tx(lambda: self.con.execute("UPDATE ledger SET stale=1 WHERE project_id=?", (pid,)), (pid, "*", token))
         for _ in range(3):
             blocked = None
@@ -348,13 +425,18 @@ class HttpTarget:
         raise blocked or Unavailable(f"{len(left)} records are still in the new system after they were removed")
 
 
-def _differs(want, have):
-    return any(have.get(k) != v for k, v in want.items())
+def _outcome(status):
+    return ("ok" if status == 200 else "rate_limited" if status == 429 else "token_refused" if status in (401, 403)
+            else "server_error" if status >= 500 or status in (408, 409, 425) else "refused")
+
+
+def _told_to_wait(until):
+    return Unavailable(f"the new system asked us to wait until {datetime.fromtimestamp(until, timezone.utc):%Y-%m-%d %H:%M} UTC, so nothing is sent before then", until)
 
 
 def _word(x):
-    """Vendor text that goes in a log or an error: a short code, or nothing."""
-    return x if isinstance(x, str) and re.fullmatch(r"[a-z_]{1,40}", x) else "other"
+    """A vendor's code as one of the words in WORDS. Its own text never goes in a log or an error: it could be the token."""
+    return next((w for w in WORDS if w == x), "other")
 
 
 def _code(answer):
@@ -363,12 +445,12 @@ def _code(answer):
 
 
 def _seconds(after):
-    """Retry-After is a number of seconds or a date."""
+    """Retry-After is a number of seconds or a date. A day is the most we wait before asking again."""
     try:
-        return max(0.0, float(after))
+        return min(DAY, max(0.0, float(after)))
     except (TypeError, ValueError):
         pass
     try:
-        return max(0.0, parsedate_to_datetime(after).timestamp() - time.time())
-    except (TypeError, ValueError):
+        return min(DAY, max(0.0, parsedate_to_datetime(after).timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError):
         return 0.0

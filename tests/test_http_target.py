@@ -213,12 +213,13 @@ class Recovery(Http):
     def test_a_request_still_on_its_way_when_the_next_worker_starts(self):
         """Looking the ID up isn't enough here: the vendor hasn't saved the record yet, and will."""
         self.ready(EQUIPMENT)
-        self.vendor.next = ["late_commit"]
+        self.vendor.hang, self.vendor.next = 6, ["late_commit"]  # long enough for a slow computer to look before it lands
+        lands = time.time() + 6
         with mock.patch.dict(os.environ, {"DESK_TARGET_TIMEOUT": "1"}), mock.patch.object(HttpTarget, "tries", 1), mock.patch.object(worker.jobs, "MAX_ATTEMPTS", 1):
             self.load()
         self.assertEqual(self.ever_created(), 0)
         self.load()
-        time.sleep(2.5)
+        time.sleep(max(0, lands - time.time()) + 3)
         self.assertEqual(self.ever_created(), 3)
         self.assertEqual(self.failing(), [])
 
