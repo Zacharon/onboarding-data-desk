@@ -252,5 +252,52 @@ class Waiting(Http):
                 self.assertEqual((len(n), self.ever_created()), (2, i + 1))
 
 
+class DryRun(Http):
+    def kept(self):
+        """Everything this app stores, as text."""
+        out = {}
+        for f in self.d.folder.rglob("*"):
+            if f.suffix == ".db":
+                con = sqlite3.connect(f)
+                out[f.name] = list(con.iterdump())
+                con.close()
+            elif f.is_file() and not re.search(r"-(wal|shm)$", f.name):
+                out[f.name] = f.read_bytes()
+        return out
+
+    def test_a_dry_run_changes_nothing_here_or_there(self):
+        self.ready(EQUIPMENT)
+        for loaded in (False, True):
+            if loaded:
+                self.load()
+            before = self.kept()
+            self.vendor.next_read = ["rate_limit", "error_before_commit"]
+            self.d.preview("H")
+            with mock.patch.object(HttpTarget, "_once", lambda *a: (429, "3600", b"{}")), self.assertRaises(Unavailable):
+                self.d.preview("H")
+            after = self.kept()
+            for name in before:
+                self.assertEqual(before[name], after[name], name)
+            self.assertEqual(set(before), set(after))
+
+    def test_a_dry_run_names_exactly_what_repair_removes(self):
+        self.ready(EQUIPMENT)
+        self.load()
+        tag, a = self.d.target._tag(1), self.held()["A"]
+        fields = json.dumps(self.stored()["A"])
+        self.vendor.store.con.execute("INSERT INTO records(entity,external_id,source,version,fields) VALUES('equipment','A',?,1,?)", (a["source"], fields))
+        self.vendor.store.con.execute("INSERT INTO records(entity,external_id,source,version,fields) VALUES('equipment','Z',?,1,?)", (tag + "1:99", fields))
+        there = {r["id"]: r["external_id"] for r in self.vendor.store.rows("equipment")}
+        files = self.d.preview("H")["files"]
+        planned = [r["id"] for f in files for r in f["examples"]["remove"]]
+        self.assertEqual(sum(f["remove"] for f in files), len(planned))
+        self.d.start_load(BOT, "H", again=True)
+        worker.work(self.d.folder)
+        left = {r["id"] for r in self.vendor.store.rows("equipment")}
+        self.assertEqual(planned, ["A"])
+        self.assertEqual(sorted(planned), sorted(k for i, k in there.items() if i not in left))
+        self.assertIn("Z", self.held())
+
+
 if __name__ == "__main__":
     unittest.main()

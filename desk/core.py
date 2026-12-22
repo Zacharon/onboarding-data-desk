@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import clean, jobs, mapping
 from .readers import read_file
-from .target import open_target
+from .target import differing, open_target
 
 ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 200
@@ -475,7 +475,14 @@ class Desk:
         return good, outcomes, problems
 
     def preview(self, project):
-        """Say what a load would do to the new system, by reading it and writing nothing."""
+        """Say what a load would do to the new system, by reading it and writing nothing, here or there."""
+        self.target.recording = False
+        try:
+            return self._preview(project)
+        finally:
+            self.target.recording = True
+
+    def _preview(self, project):
         p, out, keys = self.project(project), [], {}
         for f in self.files(p):
             if not self.latest(f["id"], True):
@@ -491,13 +498,14 @@ class Desk:
             stored, others = self.target.read(p["id"], f["entity"])
             have = {}
             for r in stored:
-                have.setdefault(r["key"], r["data"])
+                have.setdefault(r["key"], r)
             taken = [r for r in good if r["key"] in others and r["key"] not in have]
             good = [r for r in good if r["key"] not in others or r["key"] in have]
             keys[f["entity"]] = {r["key"] for r in good}
             create = [{"id": r["key"], "row": r["row_no"]} for r in good if r["key"] not in have]
-            update = [{"id": r["key"], "row": r["row_no"], "fields": ch} for r in good if r["key"] in have and (ch := _changed(r["data"], have[r["key"]]))]
-            remove = [{"id": k} for k in sorted(have) if k not in keys[f["entity"]]]
+            update = [{"id": r["key"], "row": r["row_no"], "fields": differing(r["data"], old["data"])} for r in good if (old := have.get(r["key"]))
+                      and (differing(r["data"], old["data"]) or (old["file_id"], old["row_no"]) != (f["id"], r["row_no"]))]
+            remove = [{"id": r["key"]} for r in self.target.removals(p["id"], f["entity"], keys[f["entity"]], stored)]
             held = Counter(x[3] for x in problems) + Counter({"already_there": len(taken)} if taken else {})
             n = Counter(o[2] for o in outcomes)
             out.append({"entity": f["entity"], "rows": len(rows), "create": len(create), "update": len(update), "remove": len(remove),
