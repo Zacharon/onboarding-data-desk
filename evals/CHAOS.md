@@ -37,3 +37,33 @@ All of these, or the run fails:
 | 14 | Times the token appears in the data folder, the logs or the workers' output | 0 |
 
 Speed is reported but has no pass mark, because the stand-in's rate limit and this PC decide most of it.
+
+## Result
+
+Run twice on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was busy with other work: `python -B -m evals.chaos --out evals/chaos_result.json`. **All 14 checks passed both times.** The first run used commit `c4b9f39`. A bug in the job queue was fixed after it (see below), so the test was run again on the fixed code, commit `8068b37`. The table and [chaos_result.json](chaos_result.json) show the second run.
+
+| Measure | Result |
+|---|---|
+| Source rows | 20,070 |
+| Loaded, merged, held | 11,967 + 37 + 8,066. All 20,070 rows ended as the truth says |
+| Workers killed | 31 during the load, 5 during the repair, 3 during the undo |
+| Duplicate, missing, extra or changed records | 0 |
+| Requests during the load | 427: 366 fine, 18 rate-limited, 20 server errors, 12 timeouts, 11 dropped |
+| Steps that had to be repeated | 31. Nobody had to press "load again" |
+| Damaged records | 150, all found and named correctly. Sign-off was refused, and the repair put all of them right |
+| After the undo | 0 records of that project left, 0 other records touched |
+| Time for the load | 255 seconds, or 79 source rows a second. The first run took 216 seconds, or 93 a second |
+
+**About the speed.** The stand-in allowed 20 requests a second. The time includes 1.5 seconds for each timeout, and the wait of up to 2 seconds before a new worker may take over from a killed one. A real vendor would give a different number.
+
+**About the held rows.** 40% is a lot. 3,802 rows were held because the made-up files mix day-first and month-first dates, so a date like 3/4/2024 can't be read safely. Another 4,693 are work orders whose equipment isn't loaded, mostly because it is held itself. A row can have more than one reason. The app has no way to answer thousands of rows at once. With a real file like this, the person should ask the customer for a cleaner export, or choose one date order for the column if the customer confirms it.
+
+**Could it fail at all?** With the idempotency keys deliberately broken, so that each try used a new key, the small version failed: 166 duplicate records, and 366 created beyond one per row.
+
+**Bugs.** Neither run found one. The tests around them did:
+
+- Undo stopped without reading back when the vendor said it had deleted a record that was still there.
+- The report crashed when a record came back with a field missing.
+- Found after the first run, when the unit tests ran on a busy PC: a worker that had to wait for the database could get a job whose time limit was already over. Another worker then took the same job. No data was at risk, but a job is only tried five times, so a load could stop for no good reason.
+
+**What it doesn't show.** One seed, one PC and two runs at this size. The faults are the ones the author thought of. A real vendor can fail in other ways.
