@@ -55,6 +55,9 @@ class Agent:
     name: str
 
 
+REMOVED = "{} records removed, from all loads and repairs"
+
+
 def _digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
@@ -697,7 +700,7 @@ class Desk:
 
         def write():
             self._forget(p)
-            self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'undid load',?)", (_now(), p["id"], job["payload"]["by"], f"{n} records removed"))
+            self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'undid load',?)", (_now(), p["id"], job["payload"]["by"], REMOVED.format(n)))
         jobs.finish(self.con, job, write)
 
     def _forget(self, p):
@@ -723,7 +726,7 @@ class Desk:
                 return None
             self._forget(p)
             n = self.target.remove_project(p["id"], token)
-            self._log(p["id"], actor, "undid load", f"{n} records removed")
+            self._log(p["id"], actor, "undid load", REMOVED.format(n))
             return n
         return self._tx(go)
 

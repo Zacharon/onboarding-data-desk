@@ -355,5 +355,22 @@ class DryRun(Http):
         self.assertIn("Z", self.held())
 
 
+class UndoWords(Http):
+    def test_undo_says_it_takes_out_the_whole_project(self):
+        self.ready(EQUIPMENT)
+        self.load()
+        self.vendor.store.change(self.held()["A"]["id"], description="x")
+        self.d.start_load(BOT, "H", again=True)
+        worker.work(self.d.folder)
+        test_desk.Web.start(self)
+        page = test_desk.Web.ask(self, "GET", "/p/H/report")[1]
+        for words in ("every record this project created", "all its loads and repairs", "earlier values"):
+            self.assertIn(words, page)
+        self.d.undo_load(ANN, "H")
+        worker.work(self.d.folder)
+        self.assertEqual(self.held(), {})
+        self.assertIn("from all loads and repairs", self.d._all("SELECT * FROM log ORDER BY rowid DESC")[0]["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

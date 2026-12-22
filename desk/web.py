@@ -421,7 +421,7 @@ class App:
         rows = "".join(f"<tr><td>{tag('bad', what[x['what']])}<td>{nice(x['entity'])} <code>{e(x['id'])}</code><td>{'row ' + str(x['row']) if x['row'] else ''}<td>{e(', '.join(nice(c) for c in x['fields']))}" for x in r["differences"][:50])
         more = f"<p>The first 50 of {len(r['differences'])}{' or more' if len(r['differences']) == 200 else ''}.</p>" if len(r["differences"]) > 50 else ""
         return (f"<section class=wide><h2>Records that don’t match</h2><table><tr><th>Problem<th>Record<th>Source<th>Fields{rows}</table>{more}"
-                f"<p>Loading again compares every row and puts these right.</p>{self.form_open(base + '/load')}<input type=hidden name=again value=yes><button>Load again and repair</button></form></section>")
+                f"<p>Loading again compares every row and puts these right. It leaves an extra record alone if this app has no note of creating it.</p>{self.form_open(base + '/load')}<input type=hidden name=again value=yes><button>Load again and repair</button></form></section>")
 
     @staticmethod
     def numbers(r):
@@ -451,6 +451,6 @@ class App:
                       f"<p>Columns not moved: {', '.join(f'<code>{e(c)}</code>' for c in f['unused_columns']) or 'none'}</p><p class=small>File fingerprint <code>{f['sha256'][:16]}</code></p></section>")
         s = r["signed_off"]
         sign = f"<p>{tag('ok', 'Signed off by ' + s['by'])} {e(s['at'][:16].replace('T', ' '))} UTC</p>" if s else (f"{self.form_open(base + '/report/sign')}<input type=hidden name=seen value={r['digest']}><button class=main>Sign off</button></form>" if r["go"] else "")
-        undo = (f"<section><h2>Take the records back out</h2><p>Removes this project’s records from the new system. The customer’s file and your decisions stay.</p>{self.form_open(base + '/report/undo')}"
-                "<label><span><input type=checkbox name=sure value=yes style='min-height:0'> Yes, remove them</span></label><button>Remove records</button></form></section>")
+        undo = (f"<section><h2>Take the records back out</h2><p>Removes every record this project created in the new system, across all its loads and repairs. It doesn’t bring back earlier values. The customer’s file and your decisions stay.</p>{self.form_open(base + '/report/undo')}"
+                "<label><span><input type=checkbox name=sure value=yes style='min-height:0'> Yes, remove all of them</span></label><button>Remove all records</button></form></section>")
         return self.shell("Go-live report", f"<h1>Go-live report for {e(p['name'])}</h1>{flash}<section>{top}{sign}</section><section class=wide><h2>Checks</h2><table>{checks}</table></section>{self.differences(r, base)}{files}{self.numbers(r)}{undo}", p["name"], "/report")
