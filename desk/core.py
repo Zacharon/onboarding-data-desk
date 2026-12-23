@@ -55,7 +55,7 @@ class Agent:
     name: str
 
 
-REMOVED = "{} records removed, from all loads and repairs"
+REMOVED = "{} removed, from all loads and repairs"
 
 
 def _digest(obj):
@@ -704,12 +704,12 @@ class Desk:
 
     def _undo(self, job, before_finish):
         p = self._one("SELECT * FROM projects WHERE id=?", job["project_id"])
-        n = self.target.remove_project(p["id"], job["token"], list(self.pack(p)["entities"]))
+        self.target.remove_project(p["id"], job["token"], list(self.pack(p)["entities"]))
         before_finish()
 
         def write():
             self._forget(p)
-            self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'undid load',?)", (_now(), p["id"], job["payload"]["by"], REMOVED.format(n)))
+            self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'undid load',?)", (_now(), p["id"], job["payload"]["by"], REMOVED.format("every record")))  # no number: a worker that was killed may have removed some
         jobs.finish(self.con, job, write)
 
     def _forget(self, p):
@@ -735,7 +735,7 @@ class Desk:
                 return None
             self._forget(p)
             n = self.target.remove_project(p["id"], token)
-            self._log(p["id"], actor, "undid load", REMOVED.format(n))
+            self._log(p["id"], actor, "undid load", REMOVED.format(f"{n} records"))
             return n
         return self._tx(go)
 

@@ -386,7 +386,7 @@ class UndoWords(Http):
         self.d.undo_load(ANN, "H")
         worker.work(self.d.folder)
         self.assertEqual(self.held(), {})
-        self.assertIn("from all loads and repairs", self.d._all("SELECT * FROM log ORDER BY rowid DESC")[0]["detail"])
+        self.assertEqual("every record removed, from all loads and repairs", self.d._all("SELECT * FROM log ORDER BY rowid DESC")[0]["detail"])
 
 
 
@@ -525,6 +525,60 @@ class TooBig(Http):
 
     def test_a_worker_goes_on_by_itself_when_the_first_try_never_landed(self):
         self.worker_after_a_lost_try(False)
+
+    def test_one_record_of_a_lost_try_does_not_prove_that_the_rest_will_not_come(self):
+        """A vendor that saves a batch record by record has saved one of them when the app looks."""
+        t, sent = self.d.target, []
+
+        def save(t, some):
+            path, body, key = sent[0]
+            for i in some:
+                ONCE(t, path, json.dumps({"operations": [json.loads(body)["operations"][i]]}), f"{key}-{i}")
+
+        def fake(t, *request):
+            sent.append(request)
+            if len(sent) == 1:
+                save(t, [0])
+                raise TimeoutError
+            return (413, None, b"<html>") if request == sent[0] else ONCE(t, *request)
+        with answers(fake):
+            for token in (5, 6):
+                with self.assertRaises(Unavailable):
+                    t.put_chunk(1, "equipment:2", token, self.rows(4))
+            save(t, [1, 2, 3])
+            self.assertEqual(t.put_chunk(1, "equipment:2", 7, self.rows(4)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (4, 4, 0))
+
+    def test_part_of_a_lost_try_is_kept_when_the_rest_never_comes(self):
+        t, n = self.d.target, []
+
+        def fake(t, path, body, key):
+            n.append(body)
+            if len(n) == 1:
+                ONCE(t, path, json.dumps({"operations": json.loads(body)["operations"][:1]}), "part")
+                raise TimeoutError
+            return (413, None, b"<html>") if body == n[0] else ONCE(t, path, body, key)
+        with answers(fake):
+            with self.assertRaises(Unavailable):
+                t.put_chunk(1, "equipment:2", 5, self.rows(4))
+            self.an_hour_passes()
+            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(4)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (4, 4, 0))
+
+    def test_a_page_from_something_in_between_is_no_proof_that_the_vendor_did_nothing(self):
+        t, sent = self.d.target, []
+
+        def fake(t, *request):
+            sent.append(request)
+            return (404, None, b"<html>") if len(sent) == 1 else (400, None, b'{"error":{"code":"bad_request"}}') if len(sent) == 2 else ONCE(t, *request)
+        with answers(fake):
+            for token in (5, 6):
+                with self.assertRaises(Stopped):
+                    t.put_chunk(1, "equipment:2", token, self.rows(2))
+            self.assertEqual(self.outbox(), 1)
+            ONCE(t, *sent[0])
+            self.assertEqual(t.put_chunk(1, "equipment:2", 7, self.rows(2)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (2, 2, 0))
 
     def test_a_rate_limit_before_it_is_no_reason_to_wait(self):
         n = []

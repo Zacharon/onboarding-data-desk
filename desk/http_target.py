@@ -203,7 +203,8 @@ class HttpTarget:
             if outcome != "ok":
                 self._hang_up()
             refused = outcome in ("rate_limited", "token_refused", "refused") and status >= 400
-            if refused and did_nothing:
+            # Any other page that isn't JSON may come from something in between that did pass the request on.
+            if refused and did_nothing and (isinstance(answer, dict) or status in (401, 403, 413, 429)):
                 did_nothing()
             wait, asked, until, final = 0.0, _seconds(after), 0, outcome in ("ok", "token_refused", "refused")
             if not final:
@@ -330,30 +331,33 @@ class HttpTarget:
         row = self.con.execute("SELECT unknown FROM outbox WHERE key=?", (r["key"],)).fetchone()
         unknown = row["unknown"] if row else 0
         may_land = time.time() < unknown + LATE  # before looking, or it could land in between
-        if unknown and self._landed(fence, r):
+        if unknown and self._landed(fence, r, whole=may_land):
             return True
         if may_land:
             raise Unavailable("a request got no answer and was then refused, and the first try may still be saved. "
-                              f"The app looks again at {datetime.fromtimestamp(unknown + LATE, UTC):%Y-%m-%d %H:%M} UTC, so that nothing is created twice", unknown + LATE)
+                              f"The rows aren't sent again before {datetime.fromtimestamp(unknown + LATE, UTC):%Y-%m-%d %H:%M} UTC, so that nothing is created twice", unknown + LATE)
         self._tx(lambda: self.con.execute("DELETE FROM outbox WHERE key=?", (r["key"],)), fence)
         return False
 
-    def _landed(self, fence, r):
+    def _landed(self, fence, r, whole=False):
         """Without an answer, look for what the request would have done, and forget it if the vendor has dealt with it.
 
-        The vendor saves a request as a whole. So one record it created is enough. Without one, each record it would
-        change must have moved on from the version it names, and then it can't change them any more.
+        A create is over when its record is there. An update or a delete is over when the record has moved on from the
+        version it names, because it can't change it any more. If all are over, so is the request. Long after it was
+        sent, one created record is enough. With `whole` it isn't, because the vendor may still be busy with the rest.
         """
         ops = json.loads(r["body"])["operations"]
         there = [x for mine, _ in self._lookup(fence[0], r["entity"], sorted({op["external_id"] for op in ops})).values() for x in mine]
         made, version = {op["external_id"]: op["source"] for op in ops if op["op"] == "create"}, {x["id"]: x["version"] for x in there}
         found = [x for x in there if x["source"] == made.get(x["external_id"])]
 
-        def spent(op):
-            if op["op"] == "create" or op["op"] == "update" and op["id"] not in version:
-                return False
-            return version.get(op["id"]) != op["version"]
-        if not found and not all(spent(op) for op in ops):
+        created = {x["external_id"] for x in found}
+
+        def over(op):
+            if op["op"] == "create":
+                return op["external_id"] in created
+            return (op["op"] == "delete" or op["id"] in version) and version.get(op["id"]) != op["version"]
+        if not all(over(op) for op in ops) and (whole or not found):
             return False
 
         def go():

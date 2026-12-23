@@ -32,8 +32,8 @@ Just before every try, the worker checks that no other worker has taken over its
 | 500, timeout, dropped connection | Waits 0.25 s, doubling to 8 s, at random between half and all of that. After 6 failures the job goes back to the queue, up to 5 times |
 | 401 or 403 | Stops the whole project. More tries can't help and could lock the account |
 | One record refused | Holds that row with the vendor's reason and loads the rest |
-| 413, the request is too large | Sends the same records in requests half the size, down to one record. A record that is too large alone is held. If an earlier try of that request got no answer, it first looks for what that try saved. If it finds nothing, that try may still land, so the project waits until an hour after it was sent, then looks again. Without that wait, a late write would make copies |
-| A whole request refused in another way | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered, so the request also stays open |
+| 413, the request is too large | Sends the same records in requests half the size, down to one record. A record that is too large alone is held. If an earlier try of that request got no answer, it first looks for what that try saved. Unless everything in it is there, the rest may still land, so the project waits until an hour after it was sent, then looks again. Without that wait, a late write would make copies |
+| A whole request refused in another way | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered after passing the request on, so the request stays open and its result stays unknown |
 
 ## Where it doesn't hold
 
