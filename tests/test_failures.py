@@ -501,6 +501,31 @@ class TooBig(Http):
             self.assertEqual(t.put_chunk(1, "equipment:2", 7, self.rows(10)), {})
         self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (10, 10, 0))
 
+    def worker_after_a_lost_try(self, lands):
+        """A real worker and its job queue. The first try gets no answer, and the retries are refused. The hour is cut to 1.5 seconds."""
+        self.ready(EQUIPMENT, ORDERS)
+        sent = []
+
+        def fake(t, *request):
+            sent.append((time.time(), request))
+            if len(sent) == 1:
+                raise TimeoutError
+            if len(sent) == 3 and lands:
+                ONCE(t, *sent[0][1])
+            return (413, None, b"<html>") if request == sent[0][1] else ONCE(t, *request)
+        with mock.patch.object(http_target, "LATE", 1.5), answers(fake):
+            self.load()
+        self.assertGreater(sent[2][0] - sent[0][0], 1.4)
+        self.assertEqual((sorted(self.held()), sorted(self.held("work_orders"))), (["A", "B", "C"], ["W1", "W2"]))
+        self.assertEqual((self.ever_created(), self.outbox()), (5, 0))
+        self.assertTrue(self.d.report("H")["go"])
+
+    def test_a_worker_goes_on_by_itself_when_the_first_try_landed_late(self):
+        self.worker_after_a_lost_try(True)
+
+    def test_a_worker_goes_on_by_itself_when_the_first_try_never_landed(self):
+        self.worker_after_a_lost_try(False)
+
     def test_a_rate_limit_before_it_is_no_reason_to_wait(self):
         n = []
 
