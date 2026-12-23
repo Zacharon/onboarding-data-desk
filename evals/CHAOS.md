@@ -40,7 +40,7 @@ Speed is reported but has no pass mark, because the stand-in's rate limit and th
 
 ## Result
 
-Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was busy with other work: `python -B -m evals.chaos --out evals/chaos_result.json`. **All 14 checks passed** on commit `c517195`. The table and [chaos_result.json](chaos_result.json) show that run. It was the fifth at this size:
+Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was busy with other work: `python -B -m evals.chaos --out evals/chaos_result.json`. **All 14 checks passed** on commit `c12f0c1`. The table and [chaos_result.json](chaos_result.json) show that run. It was the sixth at this size:
 
 | Run | Commit | Comparison | Result |
 |---|---|---|---|
@@ -49,6 +49,7 @@ Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was
 | 3 | `3100a9d` | exact | **failed**: the report crashed on a damaged record (see Bugs) |
 | 4 | `fbe99b0` | exact | passed |
 | 5 | `c517195` | exact | passed |
+| 6 | `c12f0c1` | exact | passed |
 
 | Measure | Result |
 |---|---|
@@ -56,11 +57,11 @@ Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was
 | Loaded, merged, held | 11,967 + 37 + 8,066. All 20,070 rows ended as the truth says |
 | Workers killed | 31 during the load, 5 during the repair, 3 during the undo |
 | Duplicate, missing, extra or changed records | 0 |
-| Requests during the load | 429: 371 fine, 18 rate-limited, 18 server errors, 11 timeouts, 11 dropped |
-| Steps that had to be repeated | 28. Nobody had to press "load again" |
+| Requests during the load | 427: 373 fine, 17 rate-limited, 19 server errors, 6 timeouts, 12 dropped |
+| Steps that had to be repeated | 31. Nobody had to press "load again" |
 | Damaged records | 150, all found and named correctly. Sign-off was refused, and the repair put all of them right |
 | After the undo | 0 records of that project left, 0 other records touched |
-| Time for the load | 150 seconds, or 133 source rows a second. Runs 1, 2 and 4 took 216, 255 and 290 seconds. The PC was busy to a different degree each time, so this is not a measured speed-up |
+| Time for the load | 137 seconds, or 146 source rows a second. Runs 1, 2, 4 and 5 took 216, 255, 290 and 150 seconds. The PC was busy to a different degree each time, so this is not a measured speed-up |
 
 **About the speed.** The stand-in allowed 20 requests a second. The time includes 1.5 seconds for each timeout, and the wait of up to 2 seconds before a new worker may take over from a killed one. A real vendor would give a different number.
 
@@ -74,6 +75,6 @@ Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was
 - The report crashed when a record came back with a field missing.
 - Found after the first run, when the unit tests ran on a busy PC: a worker that had to wait for the database could get a job whose time limit was already over. Another worker then took the same job. No data was at risk, but a job is only tried five times, so a load could stop for no good reason.
 
-A later review found eight more that these runs had missed. Each has a test in `tests/test_failures.py` that failed before the fix. One of them was in this test itself: it treated 1 and "1" as equal.
+Later reviews by other AI models found more that these runs had missed. Each one that was fixed has a test in `tests/test_failures.py` that failed before the fix. One was in this test itself: it treated 1 and "1" as equal.
 
-**What it doesn't show.** One seed, one PC and five runs at this size, and only the last one covers the loading code as it is now. The faults are the ones the author thought of. A real vendor can fail in other ways.
+**What it doesn't show.** One seed, one PC and six runs at this size, and only the last one covers the loading code as it is now. The faults are the ones the author thought of. A real vendor can fail in other ways.

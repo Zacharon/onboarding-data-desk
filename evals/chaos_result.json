@@ -76,8 +76,8 @@
   }
  ],
  "load": {
-  "seconds": 150.5,
-  "source_rows_per_second": 133.4,
+  "seconds": 137.0,
+  "source_rows_per_second": 146.5,
   "records_created": 11967,
   "rows": {
    "loaded": 11967,
@@ -100,15 +100,15 @@
    "bad_amount": 44,
    "ambiguous_date": 3802
   },
-  "requests": 429,
+  "requests": 427,
   "requests_by_outcome": {
-   "ok": 371,
-   "server_error": 18,
-   "rate_limited": 18,
-   "timeout": 11,
-   "dropped": 11
+   "ok": 373,
+   "server_error": 19,
+   "rate_limited": 17,
+   "dropped": 12,
+   "timeout": 6
   },
-  "steps_repeated": 28,
+  "steps_repeated": 31,
   "load_again_pressed": 0
  },
  "after": {
