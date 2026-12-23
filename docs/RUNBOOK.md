@@ -57,6 +57,7 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 | A row held under "The new system says this row is too large" | The vendor, or a proxy in front of it, refused that one record even when sent alone | Shorten its longest field on **Held rows**, or ask the vendor to raise the limit |
 | "request is too large (HTTP 413)" | A request with a single record in it was refused, but not because of what is in your file | Ask the vendor about the size limit, then **Load again** |
 | "the records are still being taken out" | An undo stopped before it was done. Nothing can be loaded until it is finished | [Finish the undo](#undo) |
+| "the first try may still be saved" | A request got no answer, and its retry was refused. The first try could still arrive, and sending the rows again now could make copies | Leave `serve` running. It looks again at the time shown, an hour at most, and goes on by itself |
 | "asked us to wait until" | The vendor named a time more than 5 minutes away. Nothing is sent before it | Leave `serve` running. It goes on by itself. If it gave up after 5 such answers, **Load again** later |
 | "isn't answering properly" | The vendor failed 6 times in a row, or for 5 minutes. The step was tried up to 5 times | Check the vendor's status page. Then **Load again**. It carries on from there |
 | "refused a whole batch request" | Wrong address, version or permission | Fix the connection, then **Load again**. The app then finds out whether anything in that request was saved |

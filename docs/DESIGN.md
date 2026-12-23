@@ -32,12 +32,13 @@ Just before every try, the worker checks that no other worker has taken over its
 | 500, timeout, dropped connection | Waits 0.25 s, doubling to 8 s, at random between half and all of that. After 6 failures the job goes back to the queue, up to 5 times |
 | 401 or 403 | Stops the whole project. More tries can't help and could lock the account |
 | One record refused | Holds that row with the vendor's reason and loads the rest |
-| 413, the request is too large | Checks whether any of it was saved, then sends the rest in requests half the size, down to one record. A record that is too large alone is held |
+| 413, the request is too large | Sends the same records in requests half the size, down to one record. A record that is too large alone is held. If an earlier try of that request got no answer, it first looks for what that try saved. If it finds nothing, that try may still land, so the project waits until an hour after it was sent, then looks again. Without that wait, a late write would make copies |
 | A whole request refused in another way | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered, so the request also stays open |
 
 ## Where it doesn't hold
 
 - **A worker freezes between its last check and the send, for longer than the vendor remembers keys.** The app can't stop that request. If its records were undone meanwhile, they come back, and the next report shows them. Only the vendor can close this gap, by refusing a second record with the same ID or an outdated token.
+- **A write lands more than an hour after it was sent**, and the retry was refused, for example as too large. The app has let go of that request by then, so the late write makes copies. The next report shows them. The hour is `LATE` in `desk/http_target.py`.
 - **A vendor without idempotency keys.** A create that timed out may still land after the app has looked and found nothing. The report would show the copy and a repair would remove it, but it would have existed.
 - **Someone creates the same ID at the same moment**, between the lookup and the create. The report shows it. The app doesn't delete either one.
 - **The data folder is lost.** The source tag's ID is in it. Without it, the app treats its own old records as someone else's. Back the folder up.

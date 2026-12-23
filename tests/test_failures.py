@@ -20,7 +20,7 @@ from test_http_target import EQUIPMENT, ORDERS, Http  # noqa: E402
 from desk import http_target, jobs, web, worker  # noqa: E402
 from desk.core import Desk, Refused  # noqa: E402
 from desk.http_target import HttpTarget  # noqa: E402
-from desk.target import StaleWrite, Unavailable  # noqa: E402
+from desk.target import StaleWrite, Stopped, Unavailable  # noqa: E402
 from evals import chaos  # noqa: E402
 
 ROW = {"entity": "equipment", "key": "A", "file_id": 1, "row_no": 2, "data": {"description": "new"}}
@@ -454,6 +454,81 @@ class TooBig(Http):
     def outbox(self):
         return self.d.target.con.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
 
+    def an_hour_passes(self):
+        self.d.target.con.execute("UPDATE outbox SET unknown=unknown-? WHERE unknown>0", (http_target.LATE + 60,))
+
+    def first_try(self, does, status=413, answer=b"<html>"):
+        """The first write does something and its answer is lost. The second one is refused. The rest go through."""
+        n = []
+
+        def fake(t, *request):
+            n.append(request)
+            if len(n) == 1:
+                does(t, *request)
+                raise TimeoutError
+            return (status, None, answer) if len(n) == 2 else ONCE(t, *request)
+        return answers(fake)
+
+    def test_a_first_try_that_lands_late_does_not_make_copies(self):
+        t, late = self.d.target, []
+        with self.first_try(lambda t, *request: late.append(request)):
+            with self.assertRaises(Unavailable) as x:
+                t.put_chunk(1, "equipment:2", 5, self.rows(2))
+            self.assertGreater(x.exception.not_before, time.time() + 3000)
+            self.assertEqual(self.outbox(), 1)
+            ONCE(t, *late[0])
+            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(2)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (2, 2, 0))
+
+    def test_a_refusal_after_a_lost_try_does_not_let_go_of_it_either(self):
+        t, late = self.d.target, []
+        with self.first_try(lambda t, *request: late.append(request), 400, b'{"error":{"code":"bad_request"}}'):
+            with self.assertRaises(Stopped):
+                t.put_chunk(1, "equipment:2", 5, self.rows(2))
+            self.assertEqual(self.outbox(), 1)
+            ONCE(t, *late[0])
+            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(2)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (2, 2, 0))
+
+    def test_a_first_try_that_never_lands_holds_the_load_up_for_an_hour_at_most(self):
+        t = self.d.target
+        with self.first_try(lambda *_: None), self.assertRaises(Unavailable):
+            t.put_chunk(1, "equipment:2", 5, self.rows(10))
+        with self.limit(700):
+            with self.assertRaises(Unavailable):
+                t.put_chunk(1, "equipment:2", 6, self.rows(10))
+            self.an_hour_passes()
+            self.assertEqual(t.put_chunk(1, "equipment:2", 7, self.rows(10)), {})
+        self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (10, 10, 0))
+
+    def test_a_rate_limit_before_it_is_no_reason_to_wait(self):
+        n = []
+
+        def fake(t, *request):
+            n.append(1)
+            return (429, "1", b"{}") if len(n) == 1 else (413, None, b"<html>") if len(n) == 2 else ONCE(t, *request)
+        with answers(fake):
+            self.assertEqual(self.d.target.put_chunk(1, "equipment:2", 5, self.rows(4)), {})
+        self.assertEqual((self.ever_created(), self.outbox()), (4, 0))
+
+    def test_a_saved_update_is_not_held_as_too_large_and_then_deleted(self):
+        t = self.d.target
+        t.put_chunk(1, "equipment:2", 5, self.rows(1))
+        with self.first_try(ONCE):
+            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(1, data={"description": "newer"})), {})
+        self.assertEqual(t.tidy(1, 7, ["equipment"]), 0)
+        self.assertEqual([r["fields"]["description"] for r in self.held().values()], ["newer"])
+        self.assertEqual(self.outbox(), 0)
+
+    def test_taking_records_out_goes_on_after_a_refusal(self):
+        """One record has a new ID at the vendor, so the pages were read. They are out of date after the first try."""
+        t = self.d.target
+        t.put_chunk(1, "equipment:2", 5, self.rows(6))
+        self.vendor.store.con.execute("UPDATE records SET external_id='renamed' WHERE external_id='K000'")
+        with self.first_try(ONCE):
+            t.remove_project(1, 9, ["equipment"])
+        self.assertEqual((self.held(), self.outbox()), ({}, 0))
+
     def test_a_load_goes_on_in_smaller_requests(self):
         t = self.d.target
         with self.limit(700):
@@ -469,7 +544,10 @@ class TooBig(Http):
             t._send(1, "equipment:2", 5, "equipment", [{"op": "create", "external_id": r["key"], "source": f"{t._tag(1)}1:{r['row_no']}", "fields": r["data"]} for r in self.rows(40)])
         self.assertEqual(self.outbox(), 1)
         with self.limit(700):
-            self.assertEqual(t.put_chunk(1, "equipment:2", 6, self.rows(40)), {})
+            with self.assertRaises(Unavailable):  # that worker may have stopped after sending it
+                t.put_chunk(1, "equipment:2", 6, self.rows(40))
+            self.an_hour_passes()
+            self.assertEqual(t.put_chunk(1, "equipment:2", 7, self.rows(40)), {})
         self.assertEqual((len(self.held()), self.ever_created(), self.outbox()), (40, 40, 0))
 
     def test_what_the_vendor_did_save_is_adopted_and_not_made_twice(self):
@@ -514,6 +592,21 @@ class SharedWait(Http):
             self.d.target.read(1, "equipment")
         self.assertEqual(len(self.waits), 1)
         self.assertGreaterEqual(self.waits[0], 40)
+
+    def test_the_wait_is_saved_before_the_rest_of_the_answer_is_read(self):
+        """The rest can take a while, and another worker may ask in the meantime."""
+        test, seen = self, []
+
+        class Slow:
+            status, headers = 429, {"Retry-After": "40"}
+
+            def read(self):
+                seen.append(test.saved() - time.time())
+                return b"{}"
+        real, n = http.client.HTTPConnection.getresponse, []
+        with mock.patch.object(http.client.HTTPConnection, "getresponse", lambda c: real(c) if n.append(1) or len(n) > 1 else Slow()):
+            self.d.target.read(1, "equipment")
+        self.assertGreater(seen[0], 35)
 
     def test_a_second_worker_waits_too(self):
         other, order = Desk(self.d.folder), []
