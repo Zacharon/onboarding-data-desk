@@ -1,0 +1,54 @@
+# Why the load into a vendor API holds, and where it doesn't
+
+The app loads into one of two targets. The default is a local SQLite file, where one transaction does the whole job. The other is an API reached over HTTP (`desk/http_target.py`). A request can get lost after the vendor saved it, so that one needs more care. This page is about the second.
+
+The vendor here is a stand-in written for this project (`standin/`). Each guarantee below depends on something the vendor does, so that is the first thing to check with a real one.
+
+## What each guarantee rests on
+
+**A lost answer doesn't create a record twice.** Before a batch is sent, it is written to a local outbox with a random idempotency key. It leaves the outbox when the vendor gives a definite answer. After a timeout, a dropped connection, a 500 or a killed worker, the same bytes go out again with the same key, and the vendor returns its first answer instead of creating more. A new worker finishes the outbox before it starts anything else. While a result is unknown, the request stays in the outbox, and neither a load nor an undo can finish.
+Just before every try, the worker checks that no other worker has taken over its job, that the request is still open, and that its key is less than 12 hours old. A paused worker that wakes up late stops there.
+*Needs:* a vendor that remembers keys for at least 12 hours. After that the app stops trusting a key. It looks for records with the request's own source tag, adopts them if they are there, and sends the request again if they aren't.
+
+**No row is lost.** A chunk of rows is a job in a durable queue. It is done only when every row in it was confirmed or held with a reason. A killed worker's lease runs out and another worker takes the job.
+
+**An old worker can't overwrite a newer one.** Each job has a rising token, checked in the same local transaction that writes the outbox and again before each try. A worker that lost its job can't finish it, or stop anyone else's. The vendor doesn't know these tokens. An old request that is already on its way is stopped by the vendor instead: a create gets the first answer back, and updates and deletes name the version they expect.
+*Needs:* keys, and versions or `If-Match`.
+
+**Records from someone else are left alone.** Every record the app creates carries a source tag with this data folder's ID, the project, the file and the row. If an ID exists without that tag, the row is held.
+*Needs:* a field to store the tag in, and lookup by external ID.
+
+**The report doesn't trust the load.** It reads all pages back and compares every field with what the source rows should give, by name and exact value. A field that is missing, or that nobody asked for, is a difference, even when it is empty. It finds missing, extra, doubled and changed records, whatever the vendor's answers said. Each source row must be loaded, merged, skipped or held. Sign-off runs the same report again and refuses if anything differs. It also refuses if a decision, a mapping or a step changed on this side while the report was running. That check and the signature are one transaction.
+
+**Undo is proved.** It deletes every record the project created, in all its loads and repairs, work orders first. Then it reads all pages again, and it isn't finished while one of those records is still there. A record whose ID was changed in the new system is found by the vendor's own ID. An undo that stopped halfway has to be finished before anything can be loaded again. It doesn't put back the values a record had before a repair changed it. The app doesn't keep those.
+
+**The preview writes nothing.** It plans removals with the same code as the repair, and saves nothing here or at the vendor.
+
+## When it stops instead of retrying
+
+| Answer | What happens |
+|---|---|
+| `Retry-After` on a 429 or a server error | Saves the time, waits that long plus a little at random, and tries again. Every worker on the same data folder looks at the saved time before each try, so none of them asks sooner. If the wait is more than 5 minutes, the job goes back to the queue until then. A vendor that asks for more than a day is asked again after a day |
+| 500, timeout, dropped connection | Waits 0.25 s, doubling to 8 s, at random between half and all of that. After 6 failures the job goes back to the queue, up to 5 times |
+| 401 or 403 | Stops the whole project. More tries can't help and could lock the account |
+| One record refused | Holds that row with the vendor's reason and loads the rest |
+| 413, the request is too large | Sends the same records in requests half the size, down to one record. A record that is too large alone is held. If an earlier try of that request got no answer, it first looks for what that try saved. Unless everything in it is there, the rest may still land, so the project waits until an hour after it was sent, then looks again. Without that wait, a late write would make copies |
+| A whole request refused in another way | Stops. The connection is wrong, not the data. The status decides this, even if the body can't be read. If the body isn't JSON, something in between may have answered after passing the request on, so the request stays open and its result stays unknown |
+
+## Where it doesn't hold
+
+- **A worker freezes between its last check and the send, for longer than the vendor remembers keys.** The app can't stop that request. If its records were undone meanwhile, they come back, and the next report shows them. Only the vendor can close this gap, by refusing a second record with the same ID or an outdated token.
+- **A write lands more than an hour after it was sent**, and the retry was refused, for example as too large. The app has let go of that request by then, so the late write makes copies. The next report shows them. The hour is `LATE` in `desk/http_target.py`.
+- **A vendor without idempotency keys.** A create that timed out may still land after the app has looked and found nothing. The report would show the copy and a repair would remove it, but it would have existed.
+- **Someone creates the same ID at the same moment**, between the lookup and the create. The report shows it. The app doesn't delete either one.
+- **The data folder is lost.** The source tag's ID is in it. Without it, the app treats its own old records as someone else's. Back the folder up.
+- **The vendor changes during the read.** Pages aren't a snapshot. A change made after its page was read shows up at the next report. The same goes for a change just before the signature is saved.
+- **A person edits a record this load created.** The report shows the difference. A repair puts the source value back, and undo deletes the record.
+- **An extra record has this project's tag, but the app has no note of creating it.** The report shows it. A repair leaves it alone, and undo deletes it.
+- **Work orders for equipment that was already in the new system.** They are held, because the app only links to records it loaded.
+- **The preview can't know what the vendor will refuse.** It counts those rows as created.
+- **One operator, one computer.** The page has no user accounts. The databases and the log are only as private as the folder they are in. The databases hold customer values. The request log doesn't.
+
+## Connecting a real vendor
+
+Change `_once`, `_lookup`, `_send` and `read` in `desk/http_target.py`: the addresses, the login and the shape of a record. The outbox, the queue, the report and undo stay. Leave out, in `read`, any field the vendor adds by itself, or the report counts it as a difference. Add the vendor's error codes to `WORDS`. A code that isn't there is shown as "other", because a vendor's own text could contain the token. Then run the tests and the chaos run against a copy of that vendor's behaviour before any customer data goes near it.

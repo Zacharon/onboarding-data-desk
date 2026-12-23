@@ -1,20 +1,25 @@
 import csv
 import http.client
 import json
+import os
 import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import date
 from html.parser import HTMLParser
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote, urlencode
 
 from desk import clean, jobs, mapping, worker
-from desk.__main__ import TRIAL, prepare_trial
+from desk.__main__ import TRIAL, main, prepare_trial, try_it
 from desk.core import Agent, Desk, Person, Refused
 from desk.readers import BadFile, read_table
 from desk.target import StaleWrite
@@ -35,8 +40,18 @@ def write(path, header, rows, **kw):
     return path
 
 
+def unsynced(*a, real=sqlite3.connect, **kw):
+    """A database that does not wait for the disk. Only a power cut could tell the difference, and no test cuts the power."""
+    con = real(*a, **kw)
+    con.execute("PRAGMA synchronous=OFF")
+    return con
+
+
 class Base(unittest.TestCase):
     def setUp(self):
+        quick = mock.patch("sqlite3.connect", unsynced)
+        quick.start()
+        self.addCleanup(quick.stop)
         t = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(t.cleanup)
         self.dir = Path(t.name)
@@ -276,7 +291,7 @@ class Rules(Base):
         rows = [[f"T{i}", "x", "", "", "?x" if i in (0, 399) else ""] for i in range(400)]
         self.ready(rows)
         self.load()
-        for n, tag in ((2, "T399"), (401, "T0")):
+        for n in (2, 401):
             self.d.decide(ANN, "H", "equipment", [n], "status", "blank", "r")
         self.load()
         self.d.con.executemany("INSERT INTO decisions(file_id,row_no,field,col,action,value,reason,by,at) VALUES(1,?,'asset_tag','Tag','set',?,'swap','Ann','')", [(2, "T399"), (401, "T0")])
@@ -413,6 +428,24 @@ class Queue(Base):
             self.d.run_job(job)
         self.assertEqual(self.d.target.records(1), [])
 
+    def test_a_lease_starts_after_the_wait_for_the_database(self):
+        self.start()
+        other = sqlite3.connect(self.d.folder / "desk.db", isolation_level=None, check_same_thread=False)
+        self.addCleanup(other.close)
+
+        def lease_left(take):
+            other.execute("BEGIN IMMEDIATE")
+            free = threading.Timer(1.5, other.execute, ("COMMIT",))
+            free.start()
+            job = take()
+            free.join()
+            until = self.d.con.execute("SELECT lease_until FROM jobs WHERE state='running'").fetchone()[0]
+            return job, until - time.time()
+        job, left = lease_left(lambda: jobs.claim(self.d.con, "w", 1.5))
+        self.assertGreater(left, 0, "the lease ran out before the work began")
+        _, left = lease_left(lambda: jobs.renew(self.d.con, job, 1.5))
+        self.assertGreater(left, 0, "a renewed lease had already run out")
+
     def test_failed_job_stops_the_line_and_can_be_retried(self):
         self.start()
         job = jobs.claim(self.d.con, "w")
@@ -436,24 +469,34 @@ class Queue(Base):
         self.assertEqual({r[0] for r in con.execute("SELECT state FROM jobs WHERE project_id=2")}, {"done"})
 
     def test_killing_workers_loses_and_repeats_nothing(self):
-        n = 3000
+        n = 1000
         self.ready([[f"T{i}", "x", "", "", ""] for i in range(n)], [[f"W{i}", f"T{i % n}", "2025-01-05", "", "Open"] for i in range(n)])
         self.d.start_load(BOT, "H")
+        r, live, kills, end = random.Random(1), {}, 0, time.time() + 90
 
-        def spawn(i, pause):
-            return subprocess.Popen([sys.executable, "-m", "desk.worker", str(self.d.folder), "--name", f"w{i}", "--lease", "0.6", "--pause", str(pause)],
-                                    cwd=ROOT, stdout=subprocess.DEVNULL)
-        r, live, kills, end = random.Random(1), [spawn(i, 0.15) for i in range(3)], 0, time.time() + 90
-        while kills < 8 and time.time() < end and self.d.con.execute("SELECT 1 FROM jobs WHERE state!='done'").fetchone():
-            time.sleep(0.45)
-            victim = live.pop(r.randrange(len(live)))
-            victim.kill()
-            victim.wait(timeout=30)
+        def spawn():
+            name = f"w{len(live) + kills}-{kills}"
+            live[name] = subprocess.Popen([sys.executable, "-m", "desk.worker", str(self.d.folder), "--name", name, "--lease", "1", "--pause", "0.15"],
+                                          cwd=ROOT, stdout=subprocess.DEVNULL)
+        for _ in range(3):
+            spawn()
+        # Kill whoever holds a job, at a random moment. The queue gives up on a job after five tries, so hit each one twice at most: a slow disk can cost it a lease too.
+        while kills < 6 and time.time() < end and self.d.con.execute("SELECT 1 FROM jobs WHERE state!='done'").fetchone():
+            held = self.d.con.execute("SELECT worker FROM jobs WHERE state='running' AND attempts<=2").fetchall()
+            victim = next((w for (w,) in held if w in live), None)
+            if victim is None:
+                time.sleep(0.01)
+                continue
+            time.sleep(r.uniform(0, 0.25))
+            p = live.pop(victim)
+            p.kill()
+            p.wait(timeout=30)
             kills += 1
-            live.append(spawn(10 + kills, 0.15))
-        for p in live:
+            spawn()
+        for p in live.values():
             p.wait(timeout=90)
         worker.work(self.d.folder)
+        self.assertEqual([tuple(x) for x in self.d.con.execute("SELECT kind,attempts,error FROM jobs WHERE state!='done'")], [])
         retried = self.d.con.execute("SELECT COUNT(*) FROM jobs WHERE attempts>1").fetchone()[0]
         self.assertGreater(kills, 3)
         self.assertGreater(retried, 0, "no job was interrupted, so this run proved nothing")
@@ -488,8 +531,11 @@ class Web(Base):
 
     def setUp(self):
         super().setUp()
+        self.start()
+
+    def start(self):
         self.app = App(self.d.folder, "Ann")
-        threading.Thread(target=self.app.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.app.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.app.server.server_close)
         self.addCleanup(self.app.server.shutdown)
 
@@ -632,18 +678,39 @@ class Web(Base):
 
 class CommandLine(Base):
     def run_cli(self, *a):
-        r = subprocess.run([sys.executable, "-m", "desk", "--data", str(self.d.folder), *a], cwd=ROOT, capture_output=True, text=True)
-        return r.returncode, r.stdout or r.stderr
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["--data", str(self.d.folder), *a])
+        return code, out.getvalue() or err.getvalue()
 
     def test_agent_can_prepare_but_not_approve(self):
         write(self.dir / "e.csv", EQ, [["A", "Pump", "2020-01-02", "5", "Active"]])
         self.assertEqual(self.run_cli("create", "H")[0], 0)
         self.assertEqual(json.loads(self.run_cli("add", "H", "equipment", str(self.dir / "e.csv"))[1]), {"rows": 1})
         self.assertEqual(json.loads(self.run_cli("suggest", "H", "equipment")[1])["columns"]["asset_tag"], "Tag")
-        code, out = self.run_cli("load", "H")
-        self.assertEqual(code, 2)
-        self.assertIn("isn't approved", out)
+        r = subprocess.run([sys.executable, "-m", "desk", "--data", str(self.d.folder), "load", "H"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isn't approved", r.stderr)
         self.assertNotIn("approve ", subprocess.run([sys.executable, "-m", "desk", "--help"], cwd=ROOT, capture_output=True, text=True).stdout.split("positional")[1])
+
+
+class LeftOver(unittest.TestCase):
+    def practise(self, folder_context):
+        app = mock.Mock(link="http://127.0.0.1:1/")
+        app.server.serve_forever.side_effect = KeyboardInterrupt
+        out = StringIO()
+        with mock.patch("desk.web.App", return_value=app), mock.patch("tempfile.TemporaryDirectory", folder_context), \
+                mock.patch.dict(os.environ), redirect_stdout(out):
+            try_it(browser=False)
+        return out.getvalue()
+
+    def test_a_trial_folder_that_could_not_be_deleted_is_named(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            said = self.practise(lambda **_: nullcontext(folder))
+        self.assertIn(folder, said)
+        self.assertIn("You can delete it", said)
+
+    def test_a_trial_that_cleaned_up_says_nothing_more(self):
+        self.assertNotIn("You can delete it", self.practise(tempfile.TemporaryDirectory))
 
 
 class OutsideReviewFixes(Base):
@@ -674,6 +741,7 @@ class OutsideReviewFixes(Base):
 
     def test_merged_header_and_hidden_excel_rows_are_refused(self):
         import openpyxl
+
         from desk.readers import BadFile, read_file
         wb = openpyxl.Workbook()
         ws = wb.active

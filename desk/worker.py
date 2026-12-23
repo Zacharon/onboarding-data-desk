@@ -10,7 +10,7 @@ import time
 
 from . import jobs
 from .core import Desk
-from .target import StaleWrite
+from .target import StaleWrite, Stopped
 
 
 class Heartbeat:
@@ -56,8 +56,14 @@ def work(folder, name="worker", lease=30.0, keep_running=False, pause=0.0):
                 done += 1
             except (jobs.LostLease, StaleWrite) as e:
                 print(f"{name}: let go of job {job['id']}: {e}", flush=True)
+            except Stopped as e:
+                try:
+                    jobs.stop(desk.con, job, e)
+                    print(f"{name}: stopped: {e}", flush=True)
+                except jobs.LostLease as lost:
+                    print(f"{name}: let go of job {job['id']}: {lost}", flush=True)
             except Exception as e:
-                jobs.fail(desk.con, job, f"{type(e).__name__}: {e}")
+                jobs.fail(desk.con, job, f"{type(e).__name__}: {e}", getattr(e, "not_before", 0))
                 print(f"{name}: job {job['id']} failed: {type(e).__name__}: {e}", flush=True)
     finally:
         desk.close()

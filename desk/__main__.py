@@ -5,6 +5,7 @@ person, so those exist only on the web page (`serve`).
 """
 import argparse
 import json
+import os
 import sys
 import tempfile
 import webbrowser
@@ -16,6 +17,7 @@ if sys.version_info < (3, 12):  # the page code can't even be read by an older P
 from . import worker  # noqa: E402
 from .core import Agent, Desk, Refused  # noqa: E402
 from .readers import BadFile  # noqa: E402
+from .target import TargetError  # noqa: E402
 
 SAMPLE = Path(__file__).resolve().parent.parent / "sample"
 TRIAL = "Cedar Hollow Hospital (made up)"
@@ -35,13 +37,14 @@ def prepare_trial(folder):
 
 def try_it(port=0, browser=True):
     from .web import App
+    os.environ.pop("DESK_TARGET_URL", None)  # made-up rows must never go to a real system
     with tempfile.TemporaryDirectory(prefix="desk-try-", ignore_cleanup_errors=True) as folder:
         prepare_trial(folder)
         app = App(folder, "You", port)
         print(f"Open this link: {app.link}\n\n"
               f"Then follow {SAMPLE.parent / 'FIVE_MINUTE_TEST.md'}\n"
               "It has the customer's answers and says what you should end up with.\n\n"
-              "Press Ctrl+C here to stop. Everything you did is deleted.", flush=True)
+              "Press Ctrl+C here to stop. That deletes everything you did.", flush=True)
         app.start_worker()
         if browser:
             webbrowser.open(app.link)
@@ -49,6 +52,8 @@ def try_it(port=0, browser=True):
             app.server.serve_forever()
         except KeyboardInterrupt:
             app.server.server_close()
+    if Path(folder).exists():  # Windows keeps a file that is still open
+        print(f"Some files were still in use, so this folder is left. You can delete it: {folder}", flush=True)
     return 0
 
 
@@ -72,8 +77,12 @@ def main(argv=None):
     c.add_argument("entity")
     c.add_argument("--model", help="claude-... or an Ollama model; without it only name rules are used")
     c.add_argument("--send-samples", action="store_true", help="also show the model up to four values per column (off by default)")
-    for name, text in [("load", "queue a load"), ("held", "list held rows"), ("report", "run the go-live checks")]:
-        s.add_parser(name, help=text).add_argument("project")
+    for name, text in [("preview", "say what a load would create, change and remove; writes nothing"), ("load", "queue a load"),
+                       ("held", "list held rows"), ("report", "read everything back and run the go-live checks")]:
+        c = s.add_parser(name, help=text)
+        c.add_argument("project")
+        if name == "load":
+            c.add_argument("--again", action="store_true", help="check and resend every row, even if nothing changed here")
     s.add_parser("work", help="run queued jobs until done")
     c = s.add_parser("serve", help="open the web page for a person")
     c.add_argument("--operator", required=True, help="name recorded on approvals")
@@ -82,8 +91,17 @@ def main(argv=None):
     x = a.parse_args(argv)
     if x.cmd == "try":
         return try_it(x.port, not x.no_browser)
+    try:
+        return run(x)
+    except (Refused, BadFile, TargetError, OSError, ValueError) as err:
+        print(json.dumps({"error": str(err)}), file=sys.stderr)
+        return 2
+
+
+def run(x):
     if x.cmd == "serve":
         from .web import App
+        Desk(x.data).close()  # a wrong address or token should stop here, not on the first page
         app = App(x.data, x.operator, x.port, x.host)
         print(f"Open {app.link}", flush=True)
         app.start_worker()
@@ -104,16 +122,15 @@ def main(argv=None):
             m = d.suggest(me, x.project, x.entity, x.model, x.send_samples)
             out = {"revision": m["rev"], "from": m["suggester"], **m["body"], "next": "a person has to approve this on the web page"}
         elif x.cmd == "load":
-            out = {"load": d.start_load(me, x.project), "next": "run: python -m desk work"}
+            out = {"load": d.start_load(me, x.project, x.again), "next": "run: python -m desk work"}
+        elif x.cmd == "preview":
+            out = d.preview(x.project)
         elif x.cmd == "held":
             out = d.problems(x.project)
         else:
             out = d.report(x.project)
         print(json.dumps(out, indent=1))
         return 1 if x.cmd == "report" and not out["go"] else 0
-    except (Refused, BadFile, OSError, ValueError) as err:
-        print(json.dumps({"error": str(err)}), file=sys.stderr)
-        return 2
     finally:
         d.close()
 

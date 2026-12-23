@@ -31,9 +31,9 @@ def enqueue(con, project_id, kind, payload, dedupe, stage):
 
 def claim(con, worker, lease=30.0, now=None):
     """Take the next job whose earlier stages are finished, or None."""
-    now = time.time() if now is None else now
     con.execute("BEGIN IMMEDIATE")
     try:
+        now = time.time() if now is None else now  # after the wait for the lock, or the lease could be over before it starts
         con.execute("UPDATE jobs SET state='failed', error=COALESCE(error,'worker stopped responding') "
                     "WHERE state='running' AND lease_until<? AND attempts>=?", (now, MAX_ATTEMPTS))
         row = con.execute(
@@ -67,29 +67,42 @@ def check(con, job):
 
 
 def renew(con, job, lease=30.0):
-    n = con.execute("UPDATE jobs SET lease_until=? WHERE id=? AND token=? AND state='running'",
-                    (time.time() + lease, job["id"], job["token"])).rowcount
+    con.execute("BEGIN IMMEDIATE")  # wait for the lock first, then read the clock
+    try:
+        n = con.execute("UPDATE jobs SET lease_until=? WHERE id=? AND token=? AND state='running'",
+                        (time.time() + lease, job["id"], job["token"])).rowcount
+    finally:
+        con.execute("COMMIT")
     if not n:
         raise LostLease(f"job {job['id']} was taken over")
 
 
-def finish(con, job, write=None):
-    """Save results and mark the job done in one transaction, or do neither."""
+def finish(con, job, write=None, done=True):
+    """Save results and mark the job done in one transaction, or do neither. Only the worker that still holds the job can."""
     con.execute("BEGIN IMMEDIATE")
     try:
         check(con, job)
         if write:
             write()
-        con.execute("UPDATE jobs SET state='done',error=NULL WHERE id=?", (job["id"],))
+        if done:
+            con.execute("UPDATE jobs SET state='done',error=NULL WHERE id=?", (job["id"],))
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise
 
 
-def fail(con, job, error):
+def fail(con, job, error, not_before=0):
     """Retry later with growing, randomised waits; stop after MAX_ATTEMPTS."""
     last = job["attempts"] >= MAX_ATTEMPTS
     wait = min(60, 2 ** job["attempts"]) * random.uniform(0.5, 1.0)
     con.execute("UPDATE jobs SET state=?,run_after=?,error=? WHERE id=? AND token=? AND state='running'",
-                ("failed" if last else "queued", time.time() + wait, str(error)[:500], job["id"], job["token"]))
+                ("failed" if last else "queued", max(time.time() + wait, not_before), str(error)[:500], job["id"], job["token"]))
+    if not_before:  # the vendor asked everyone to wait, so the project's other steps wait too
+        con.execute("UPDATE jobs SET run_after=MAX(run_after,?) WHERE project_id=? AND state='queued'", (not_before, job["project_id"]))
+
+
+def stop(con, job, error):
+    """Stop the whole project at once: a person has to act first, and more tries could lock the account."""
+    finish(con, job, lambda: con.execute("UPDATE jobs SET state='failed',error=? WHERE project_id=? AND (state='queued' OR id=?)",
+                                         (str(error)[:500], job["project_id"], job["id"])), done=False)

@@ -10,17 +10,20 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 from email.parser import BytesParser
 from email.policy import HTTP
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import worker
 from .core import Desk, Person, Refused
 from .readers import MAX_BYTES, BadFile
+from .target import TargetError
 
 CSS = """
 :root{--ink:#1d2422;--soft:#5b6663;--line:#d5dbd8;--paper:#fff;--ground:#f3f5f3;--go:#17633f;--goS:#e2f1e8;--stop:#9a2f1d;--stopS:#fae9e4;--look:#7a5200;--lookS:#fbf0d7;--act:#1f4e79}
@@ -45,7 +48,8 @@ CODES = {"missing": "Required cell is blank", "ambiguous_date": "Date can be rea
          "unknown_value": "Word isn't on the list", "damaged_id": "ID was damaged by a spreadsheet", "conflicting_duplicate": "Two different rows share an ID",
          "no_match": "Points to equipment that isn't loaded", "wrong_order": "Dates are in the wrong order", "swapped_date": "Day and month may be switched", "placeholder_date": "Date looks like a stand-in for “none”",
          "broken_cell": "Cell was damaged by a spreadsheet", "ditto": "Means “same as above”", "footer_row": "Looks like a total or note", "repeated_header": "Repeats the column names",
-         "heading_row": "May be a heading", "unclear_unit": "Unit isn’t clear"}
+         "heading_row": "May be a heading", "unclear_unit": "Unit isn’t clear", "vendor_rejected": "The new system refused this row",
+         "already_there": "The new system already has this ID", "too_big": "The new system says this row is too large"}
 ORDERS = [("", "Choose…"), ("mdy", "Month first (3/4 is March 4)"), ("dmy", "Day first (3/4 is 3 April)"), ("hold", "Mixed: hold unclear dates")]
 
 
@@ -71,6 +75,12 @@ def tag(kind, text):
     return f'<span class="tag {kind}">{e(text)}</span>'
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        TCPServer.server_bind(self)  # the usual one also looks up this computer's name, which can take a second
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class App:
     def __init__(self, folder, operator, port=0, host="127.0.0.1", public_port=None):
         self.folder, self.person, self.key, self.form = folder, Person(operator), secrets.token_urlsafe(24), secrets.token_urlsafe(24)
@@ -86,7 +96,7 @@ class App:
 
             def log_message(self, *_):
                 pass
-        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.server = Server((host, port), Handler)
         self.port = public_port or self.server.server_address[1]
         self.link = f"http://127.0.0.1:{self.port}/?key={self.key}"
 
@@ -125,6 +135,7 @@ class App:
         if not cookie or not hmac.compare_digest(cookie.value.encode(), self.key.encode()):
             return self.send(h, 403, "Open the link printed in the window that started this desk.")
         desk = Desk(self.folder)
+        desk.target.tries, desk.target.patience = 3, 15  # a person is waiting for this page
         try:
             parts = [unquote(x) for x in url.path.split("/") if x]
             if body is not None:
@@ -139,7 +150,7 @@ class App:
                     return self.send(h, 403, "This form is out of date. Go back and reload the page.")
                 try:
                     where = self.act(desk, parts, fields, upload)
-                except (Refused, BadFile, ValueError) as x:
+                except (Refused, BadFile, TargetError, ValueError) as x:
                     back = "/" + "/".join(quote(a, safe="") for a in parts[:-1])
                     return self.send(h, 303, "", [("Location", f"{back}?error={quote(str(x))}")])
                 return self.send(h, 303, "", [("Location", where)])
@@ -147,6 +158,8 @@ class App:
                 return self.send(h, 200, self.page(desk, parts, query))
             except Refused as x:
                 return self.send(h, 404, self.shell("Not found", f"<h1>Not found</h1><p>{e(x)}</p><p><a href='/'>All projects</a></p>"))
+            except TargetError as x:
+                return self.send(h, 503, self.shell("The new system didn’t answer", f"<h1>The new system didn’t answer</h1><p>{e(say(str(x)))}.</p><p>Nothing was changed. Reload this page to try again.</p>", *parts[1:2]))
         finally:
             desk.close()
 
@@ -209,7 +222,7 @@ class App:
                 return home
             return f"{home}/map/{entity}?saved=1"
         if rest == ["load"]:
-            d.start_load(self.person, name)
+            d.start_load(self.person, name, one("again") == "yes")
             self.start_worker()
             return home
         if rest == ["held", "decide"]:
@@ -225,6 +238,8 @@ class App:
             if one("sure") != "yes":
                 raise Refused("tick the box to confirm you want to take the records back out")
             d.undo_load(self.person, name)
+            if d.target.remote:
+                self.start_worker()
             return home
         raise Refused("unknown action")
 
@@ -262,6 +277,8 @@ class App:
             return self.held(d, p, base, flash)
         if rest == ["report"]:
             return self.report(d, p, base, flash)
+        if rest == ["preview"]:
+            return self.preview(d, p, base)
         raise Refused("that page doesn't exist")
 
     def overview(self, d, p, base, flash):
@@ -285,18 +302,27 @@ class App:
         states = {r["state"]: r["n"] for r in d._all("SELECT state,COUNT(*) n FROM jobs WHERE project_id=? GROUP BY state", p["id"])}
         busy = any(states.get(s) for s in ("queued", "running")) and not states.get("failed")
         held = d._one("SELECT COUNT(DISTINCT x.file_id||':'||x.row_no) n FROM problems x JOIN files f ON f.id=x.file_id WHERE f.project_id=?", p["id"])["n"]
-        load = ""
+        load, undoing = "", d.undoing(p["id"])
         if busy:
             if not (self.worker and self.worker.is_alive()):
                 self.start_worker()
             total = sum(states.values())
-            load = f"<section><h2>Loading</h2><p role=status>{states.get('done', 0)} of {total} steps done. This page updates by itself.</p></section>"
+            late = d._one("SELECT error FROM jobs WHERE project_id=? AND state='queued' AND error IS NOT NULL AND run_after>? ORDER BY run_after DESC", p["id"], time.time() + 60)
+            wait = f"<p>Waiting: {e(late['error'].split(': ', 1)[-1])}.</p>" if late else ""
+            load = f"<section><h2>{'Taking the records out' if undoing else 'Loading'}</h2><p role=status>{states.get('done', 0)} of {total} steps done. This page updates by itself.</p>{wait}</section>"
+        elif undoing:  # whatever else has changed since, this has to be finished before anything can be loaded
+            err = d._one("SELECT error FROM jobs WHERE project_id=? AND state='failed'", p["id"])["error"]
+            load = (f"<section><h2>Taking the records out</h2><p class='note err'>A step failed {tag('bad', 'Stopped')}<br>{e(err)}<br>Trying again carries on from there. Nothing can be loaded until this is finished.</p>"
+                    f"{self.form_open(base + '/report/undo')}<input type=hidden name=sure value=yes><button class=main>Finish taking the records out</button></form></section>")
         elif ready:
             msg = f"<p>{held:,} rows are held. <a href='{base}/held'>Answer the questions</a>, then load again.</p>" if held else ""
             if states.get("failed"):
                 err = d._one("SELECT error FROM jobs WHERE project_id=? AND state='failed'", p["id"])["error"]
                 msg = f"<p class='note err'>A step failed {tag('bad', 'Stopped')}<br>{e(err)}<br>Loading again retries it. Nothing is loaded twice.</p>"
-            load = f"<section><h2>Load into the new system</h2>{msg}{self.form_open(base + '/load')}<button class=main>{'Load again' if states else 'Load'}</button></form></section>"
+            again = "<input type=hidden name=again value=yes>" if states and d.target.remote and not states.get("failed") else ""
+            where = f"<p>Loads into <code>{e(d.target.where)}</code></p>" if d.target.remote else ""
+            load = (f"<section><h2>Load into the new system</h2>{where}{msg}<p><a href='{base}/preview'>See what a load would change</a> before anything is written.</p>"
+                    f"{self.form_open(base + '/load')}{again}<button class=main>{'Load again' if states else 'Load'}</button></form></section>")
         return self.shell(p["name"], f"<h1>{e(p['name'])}</h1>{flash}{''.join(out)}{load}", p["name"], "", refresh=busy)
 
     def mapping(self, d, p, ent, base, flash):
@@ -377,6 +403,42 @@ class App:
         rest = f"<p class=small>{len(g) - 30} more rows appear after these are answered.</p>" if len(g) > 30 else ""
         return f"<div class=ticks>{out}{rest}</div>"
 
+    def preview(self, d, p, base):
+        r, out = d.preview(p["name"]), ""
+        for f in r["files"]:
+            why = "".join(f"<li>{e(CODES.get(k, k))}: {v:,}</li>" for k, v in sorted(f["held_by_reason"].items(), key=lambda kv: -kv[1]))
+            lists = ""
+            for kind, title in [("create", "To create"), ("update", "To change"), ("remove", "To remove")]:
+                rows = "".join(f"<li><code>{e(x['id'])}</code>{' row ' + str(x['row']) if x.get('row') else ''}{': ' + e(', '.join(nice(c).lower() for c in x['fields'])) if x.get('fields') else ''}</li>" for x in f["examples"][kind])
+                lists += f"<details><summary>{title}: first {len(f['examples'][kind])} of {f[kind]:,}</summary><ul>{rows}</ul></details>" if rows else ""
+            counts = "".join(f"<tr><td>{t}<td>{f[k]:,}" for k, t in [("create", "Create"), ("update", "Change"), ("remove", "Remove"), ("unchanged", "Already right"),
+                                                                    ("held", "Held for you"), ("merged", "Exact repeats, loaded once"), ("skipped", "Left out by your decision")])
+            out += (f"<section><h2>{nice(f['entity'])}</h2><p>{f['rows']:,} rows in the file</p><table>{counts}</table>{lists}"
+                    f"{f'<details><summary>Why rows are held</summary><ul>{why}</ul></details>' if why else ''}</section>")
+        return self.shell("What a load would change", f"<h1>What a load would change</h1><p>Read from {e(r['new_system'])} just now. Nothing was written.</p>"
+                          f"<p class=soft>The new system can still refuse a row when it’s sent. Those rows are held, with its reason.</p>{out}<p><a href='{base}'>Back to the overview</a></p>", p["name"])
+
+    def differences(self, r, base):
+        if not r["differences"]:
+            return ""
+        what = {"missing": "Missing", "extra": "Shouldn’t be there", "different": "Different"}
+        rows = "".join(f"<tr><td>{tag('bad', what[x['what']])}<td>{nice(x['entity'])} <code>{e(x['id'])}</code><td>{'row ' + str(x['row']) if x['row'] else ''}<td>{e(', '.join(nice(c) for c in x['fields']))}" for x in r["differences"][:50])
+        more = f"<p>The first 50 of {len(r['differences'])}{' or more' if len(r['differences']) == 200 else ''}.</p>" if len(r["differences"]) > 50 else ""
+        return (f"<section class=wide><h2>Records that don’t match</h2><table><tr><th>Problem<th>Record<th>Source<th>Fields{rows}</table>{more}"
+                f"<p>Loading again compares every row and puts these right. It leaves an extra record alone if this app has no note of creating it.</p>{self.form_open(base + '/load')}<input type=hidden name=again value=yes><button>Load again and repair</button></form></section>")
+
+    @staticmethod
+    def numbers(r):
+        n = r["run"]
+        if not n:
+            return ""
+        lines = [("Rows worked through", f"{n['rows']:,}"), ("Time", f"{n['seconds']:,.0f} seconds, waits included" if n["seconds"] >= 10 else f"{n['seconds']} seconds"),
+                 ("Rows per second", f"{n['rows_per_second']:,}"), ("Steps repeated after a failure", n["steps_repeated"])]
+        if "requests" in n:
+            lines += [("Requests sent", f"{n['requests']:,}"), ("Retries", f"{n['retries']:,}"), ("Waits for the rate limit", f"{n['rate_limit_waits']:,} ({n['rate_limit_seconds']:g} seconds)")]
+        lines += [("Held: " + CODES.get(k, k), f"{v:,}") for k, v in n["held_by_reason"].items()]
+        return f"<section><details><summary><b>How the last load went</b></summary><table>{''.join(f'<tr><td>{e(a)}<td>{e(b)}' for a, b in lines)}</table></details></section>"
+
     def report(self, d, p, base, flash):
         r = d.report(p["name"])
         bad = [c for c in r["checks"] if not c["ok"]]
@@ -393,6 +455,6 @@ class App:
                       f"<p>Columns not moved: {', '.join(f'<code>{e(c)}</code>' for c in f['unused_columns']) or 'none'}</p><p class=small>File fingerprint <code>{f['sha256'][:16]}</code></p></section>")
         s = r["signed_off"]
         sign = f"<p>{tag('ok', 'Signed off by ' + s['by'])} {e(s['at'][:16].replace('T', ' '))} UTC</p>" if s else (f"{self.form_open(base + '/report/sign')}<input type=hidden name=seen value={r['digest']}><button class=main>Sign off</button></form>" if r["go"] else "")
-        undo = (f"<section><h2>Take the records back out</h2><p>Removes this project’s records from the new system. The customer’s file and your decisions stay.</p>{self.form_open(base + '/report/undo')}"
-                "<label><span><input type=checkbox name=sure value=yes style='min-height:0'> Yes, remove them</span></label><button>Remove records</button></form></section>")
-        return self.shell("Go-live report", f"<h1>Go-live report for {e(p['name'])}</h1>{flash}<section>{top}{sign}</section><section class=wide><h2>Checks</h2><table>{checks}</table></section>{files}{undo}", p["name"], "/report")
+        undo = (f"<section><h2>Take the records back out</h2><p>Removes every record this project created in the new system, across all its loads and repairs. It doesn’t bring back earlier values. The customer’s file and your decisions stay.</p>{self.form_open(base + '/report/undo')}"
+                "<label><span><input type=checkbox name=sure value=yes style='min-height:0'> Yes, remove all of them</span></label><button>Remove all records</button></form></section>")
+        return self.shell("Go-live report", f"<h1>Go-live report for {e(p['name'])}</h1>{flash}<section>{top}{sign}</section><section class=wide><h2>Checks</h2><table>{checks}</table></section>{self.differences(r, base)}{files}{self.numbers(r)}{undo}", p["name"], "/report")
