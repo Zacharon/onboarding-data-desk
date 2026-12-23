@@ -40,7 +40,7 @@ Speed is reported but has no pass mark, because the stand-in's rate limit and th
 
 ## Result
 
-Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was busy with other work: `python -B -m evals.chaos --out evals/chaos_result.json`. **All 14 checks passed** on commit `fbe99b0`. The table and [chaos_result.json](chaos_result.json) show that run. It was the fourth at this size:
+Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was busy with other work: `python -B -m evals.chaos --out evals/chaos_result.json`. **All 14 checks passed** on commit `c517195`. The table and [chaos_result.json](chaos_result.json) show that run. It was the fifth at this size:
 
 | Run | Commit | Comparison | Result |
 |---|---|---|---|
@@ -48,18 +48,19 @@ Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was
 | 2 | `8068b37` | the first, looser one | passed |
 | 3 | `3100a9d` | exact | **failed**: the report crashed on a damaged record (see Bugs) |
 | 4 | `fbe99b0` | exact | passed |
+| 5 | `c517195` | exact | passed |
 
 | Measure | Result |
 |---|---|
 | Source rows | 20,070 |
 | Loaded, merged, held | 11,967 + 37 + 8,066. All 20,070 rows ended as the truth says |
-| Workers killed | 29 during the load, 5 during the repair, 3 during the undo |
+| Workers killed | 31 during the load, 5 during the repair, 3 during the undo |
 | Duplicate, missing, extra or changed records | 0 |
-| Requests during the load | 405: 358 fine, 14 rate-limited, 17 server errors, 5 timeouts, 11 dropped |
-| Steps that had to be repeated | 29. Nobody had to press "load again" |
+| Requests during the load | 429: 371 fine, 18 rate-limited, 18 server errors, 11 timeouts, 11 dropped |
+| Steps that had to be repeated | 28. Nobody had to press "load again" |
 | Damaged records | 150, all found and named correctly. Sign-off was refused, and the repair put all of them right |
 | After the undo | 0 records of that project left, 0 other records touched |
-| Time for the load | 290 seconds, or 69 source rows a second. The first two runs took 216 and 255 seconds |
+| Time for the load | 150 seconds, or 133 source rows a second. Runs 1, 2 and 4 took 216, 255 and 290 seconds. The PC was busy to a different degree each time, so this is not a measured speed-up |
 
 **About the speed.** The stand-in allowed 20 requests a second. The time includes 1.5 seconds for each timeout, and the wait of up to 2 seconds before a new worker may take over from a killed one. A real vendor would give a different number.
 
@@ -75,4 +76,4 @@ Run on 2026-12-22 with seed 20261222 and Python 3.14.5, on a Windows PC that was
 
 A later review found eight more that these runs had missed. Each has a test in `tests/test_failures.py` that failed before the fix. One of them was in this test itself: it treated 1 and "1" as equal.
 
-**What it doesn't show.** One seed, one PC and four runs at this size, and only the last one covers the code as it is now. The faults are the ones the author thought of. A real vendor can fail in other ways.
+**What it doesn't show.** One seed, one PC and five runs at this size, and only the last one covers the loading code as it is now. The faults are the ones the author thought of. A real vendor can fail in other ways.

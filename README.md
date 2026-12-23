@@ -6,7 +6,7 @@ When a hospital moves its equipment list into a new system, the spreadsheet has 
 
 **The result so far.** In the sample, 9 of 24 rows are held at the first load. Five answers settle them all, and the final report accounts for every row.
 
-In [a failure test](evals/CHAOS.md), 20,070 made-up rows went to a stand-in vendor API that failed at random, while the worker was killed 29 times. No record was duplicated, missing or silently changed. 40% of the rows were held for a person.
+In [a failure test](evals/CHAOS.md), 20,070 made-up rows went to a stand-in vendor API that failed at random, while the worker was killed 31 times. No record was duplicated, missing or silently changed. 40% of the rows were held for a person.
 
 ## Try it in five minutes
 

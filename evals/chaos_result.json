@@ -11,7 +11,7 @@
   },
   {
    "name": "workers killed during the load",
-   "value": 29,
+   "value": 31,
    "ok": true
   },
   {
@@ -76,8 +76,8 @@
   }
  ],
  "load": {
-  "seconds": 290.4,
-  "source_rows_per_second": 69.1,
+  "seconds": 150.5,
+  "source_rows_per_second": 133.4,
   "records_created": 11967,
   "rows": {
    "loaded": 11967,
@@ -100,15 +100,15 @@
    "bad_amount": 44,
    "ambiguous_date": 3802
   },
-  "requests": 405,
+  "requests": 429,
   "requests_by_outcome": {
-   "ok": 358,
-   "server_error": 17,
-   "rate_limited": 14,
-   "dropped": 11,
-   "timeout": 5
+   "ok": 371,
+   "server_error": 18,
+   "rate_limited": 18,
+   "timeout": 11,
+   "dropped": 11
   },
-  "steps_repeated": 29,
+  "steps_repeated": 28,
   "load_again_pressed": 0
  },
  "after": {
