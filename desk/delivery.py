@@ -4,12 +4,14 @@ An approval covers the exact text of every request, the address and the company,
 by their SHA-256. The sender works from the stored text and nothing else. It checks
 that hash, the approval and the customer's data again before each request.
 
-A request is marked as sent before it goes out. If the answer is lost, whoever takes
+A request is marked as sent when the connection is open and only the sending is left,
+so a worker that was asleep finds out that its turn is over. If the answer is lost, whoever takes
 over looks for the records first. Atlas saves a request whole or not at all, so they
 are all there or none are. If none are, it waits an hour before it sends them again,
 because the first try could still arrive and Atlas would make them twice.
 """
 import hashlib
+import html
 import json
 import os
 import time
@@ -88,6 +90,7 @@ class Delivery:
     def prepare(self, actor, project):
         """Work out exactly what would be sent, by reading Atlas and writing nothing there."""
         p = self.d.project(project)
+        before = self._standing(p)
         report, rows, left = self._clean(p)
         if self._running(p):
             raise Refused("a delivery is still being sent; wait until it has finished")
@@ -95,13 +98,13 @@ class Delivery:
         self._settle(p, client)
         account = client.account()
         mine, make, change = {k: self._mine(p, account, k) for k in KINDS[1:]}, {k: [] for k in KINDS}, {k: [] for k in KINDS}
-        was, same, used, there = {}, dict.fromkeys(KINDS, 0), [], client.places()
+        was, same, used, there = {}, dict.fromkeys(KINDS, 0), {}, client.places()
         for r in rows["locations"]:
             hits = there.get(r["id"].casefold(), [])
             if len(hits) > 1:
                 raise Refused(f"Atlas has {len(hits)} locations called {r['id']} and would pick one by itself; rename or remove one there first")
             if hits:
-                used.append(r["id"])
+                used[r["id"]] = hits[0]["id"]
                 same["locations"] += 1
             else:
                 make["locations"].append(r)
@@ -139,10 +142,12 @@ class Delivery:
                                  "items": [{"id": r["id"], "row": r["row"], "asset": r.get("asset"), **(old or {})} for r, old in part]})
         stale = [{"kind": k, "id": x} for k in KINDS[1:] for x in sorted(mine[k].keys() - {r["id"] for r in rows[k]})]
         body = json.dumps({"product": atlas.PRODUCT, "version": atlas.VERSION, "address": client.where, "account": account, "project": p["name"], "pack": p["pack"],
-                           "requests": requests, "left_out": left, "already_right": same, "locations_used_as_they_are": used, "no_longer_in_your_files": stale,
+                           "requests": requests, "left_out": left, "already_right": same, "location_ids": used, "no_longer_in_your_files": stale,
                            "notes": atlas.FACTS + ([atlas.LINKED] if atlas.coded_links(rows) else []) + ([atlas.UPDATES] if was else []), "data": report["digest"]}, sort_keys=True, ensure_ascii=True)
 
         def go():
+            if self._running(p) or self._standing(p) != before:
+                raise Refused("something was prepared, approved or changed while this was being worked out; look at what is there now, or prepare again")
             row = self._last(p)
             if row is None or row["digest"] != digest_of(body) or row["result"]:
                 self.con.execute("INSERT INTO deliveries(project_id,body,digest,version,made_by,at) VALUES(?,?,?,?,?,?)",
@@ -178,6 +183,11 @@ class Delivery:
     # ---- look at it -----------------------------------------------------------------
     def _last(self, p):
         return self.d._one("SELECT * FROM deliveries WHERE project_id=? ORDER BY id DESC LIMIT 1", p["id"])
+
+    def _standing(self, p):
+        """What a new plan must not overtake: the data it is made from, and the newest plan with what a person or a worker did to it."""
+        row = self._last(p)
+        return self.d._version(p), row and (row["id"], row["approved_at"], row["result"])
 
     def _steps(self, row):
         return [tuple(s) for s in self.con.execute("SELECT step,state,at FROM delivery_steps WHERE delivery_id=? ORDER BY step", (row["id"],))]
@@ -289,6 +299,8 @@ class Delivery:
                 raise Stopped("only part of one request is in Atlas, which it shouldn't do. Look at those records there before anything else is sent")
             if time.time() < at + LATE:
                 raise self._wait(at)
+        self._same_places(plan, request, client)
+        marked = []
 
         def mark():
             jobs.check(self.con, job)
@@ -296,8 +308,10 @@ class Delivery:
             now = time.time()
             self.con.execute("INSERT INTO delivery_steps VALUES(?,?,'sent',?) ON CONFLICT DO UPDATE SET state='sent',at=excluded.at", (row["id"], n, now))
             return now
-        now = self.d._tx(mark)
-        known, said = client.send(request["path"], request["text"])
+        known, said = client.send(request["path"], request["text"], lambda: marked.append(self.d._tx(mark)))
+        if known == "unsent":
+            raise Unavailable("Atlas couldn't be reached, so nothing was sent")
+        now = marked[0]
         if known == "no":
             self.con.execute("UPDATE delivery_steps SET state=?,at=? WHERE delivery_id=? AND step=? AND at=?", (state, at, row["id"], n, now))
             if "HTTP 429" in said:
@@ -312,6 +326,15 @@ class Delivery:
             raise Stopped(f"Atlas accepted the {TITLES[request['kind']].lower()} but they aren't there. When an import fails, Atlas {atlas.VERSION} says so only in its own server log, "
                           f"under {request['path'].split('=')[1]}. A copy without a license takes no more imports, not even corrections, once it has 10 locations, 50 assets or 30 open work orders. Fix the cause, then approve again after {_until(now + LATE)}")
         raise self._wait(now)
+
+    def _same_places(self, plan, request, client):
+        """Atlas looks a location up by its name. So the name must still lead to one location only, and to the one that was approved."""
+        names = {html.unescape(b["locationName"]) for b in json.loads(request["text"]) if b.get("locationName")}
+        there = client.places() if names else {}
+        for name in sorted(names):
+            now = [r["id"] for r in there.get(name.casefold(), [])]
+            if len(now) != 1 or now[0] != plan["location_ids"].get(name, now[0]):
+                raise Stopped(f"the name {name} doesn't lead to the location in Atlas that it did when this was prepared. Look at the locations there, then prepare it again")
 
     @staticmethod
     def _wait(at):
@@ -352,10 +375,12 @@ class Delivery:
         rows = {k: [] for k in KINDS}
         for request in plan["requests"]:
             rows[request["kind"]] += [{"id": i["id"], "body": b, "asset": i["asset"], "new": "was" not in i} for b, i in zip(json.loads(request["text"]), request["items"], strict=True)]
-        return self._compare(p, plan["account"], rows, client)
+        return self._compare(p, plan["account"], rows, client, plan["location_ids"])
 
-    def _compare(self, p, account, rows, client):
+    def _compare(self, p, account, rows, client, places=None):
+        """`places` is {name: ID in Atlas} for the locations a person approved. Without it, each name has to lead to one location."""
         bad, seen, coded, ids = [], 0, 0, {}
+        spot = {name: there[0]["id"] for name, there in client.places().items() if len(there) == 1} | {name.casefold(): i for name, i in (places or {}).items()}
         for kind in KINDS:
             ids[kind], key = self._mine(p, account, kind), atlas.KEY[kind]
             found = client.by_key(kind, [r["body"][key] for r in rows[kind]])
@@ -368,6 +393,9 @@ class Delivery:
                 fields = [] if kind == "locations" and not r.get("new") else atlas.differing(kind, r["body"], hits[0], r.get("new", False))
                 if r.get("asset") and atlas.dig(hits[0], "asset.id") != ids["assets"].get(r["asset"]) and "assetName" not in fields:
                     fields.append("assetName")  # the right name on the wrong record
+                place = r["body"].get("locationName")
+                if place and atlas.dig(hits[0], "location.id") != spot.get(html.unescape(place).casefold()) and "locationName" not in fields:
+                    fields.append("locationName")
                 if fields:
                     bad.append({"kind": kind, "id": r["id"], "what": "different", "fields": fields})
                 coded += any(isinstance(v, str) and atlas.kept(v) != v for f, v in r["body"].items() if f not in ("locationName", "assetName"))

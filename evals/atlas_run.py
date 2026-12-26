@@ -114,10 +114,11 @@ def dying_worker(folder, kind):
     """Send everything up to the first request of this kind, let that one arrive, and end the process without reading the answer."""
     real = Atlas._once
 
-    def once(self, path, body):
+    def once(self, path, body, ready=None):
         if body is None or not path.startswith(f"/import/{kind}"):
-            return real(self, path, body)
+            return real(self, path, body, ready)
         c = http.client.HTTPConnection(self.host, timeout=30)
+        ready()
         c.request("POST", self.base + path, body, {**self._head, "Content-Type": "application/json", "Accept": "application/json"})
         time.sleep(2)  # ending at once would break the connection, and then the request may never arrive
         os._exit(9)

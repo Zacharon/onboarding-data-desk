@@ -55,7 +55,7 @@ Atlas has no idempotency keys and no record versions, and it answers "success" e
 
 **A person approves the exact text.** Preparing stores the whole content: every request as the text that will go out, the address, the account, and what is left out. The approval is the SHA-256 of all that. Just before each request the sender checks that the stored text still has that hash, that the approval is less than a day old, and that nothing changed in the project. It sends the stored text and makes nothing new. The command line and scripts have no way to approve.
 
-**An interrupted run doesn't make records twice.** Each request is marked as sent before it leaves. Whoever carries on looks for its records first. Atlas saves a request whole or not at all, so all of them are there or none are. If none are, the first try could still arrive, so it waits an hour before it sends the request again.
+**An interrupted run doesn't make records twice.** Each request is marked as sent when the connection is open and only the sending is left. A worker that was asleep finds out there that somebody else took over. Whoever carries on looks for its records first. Atlas saves a request whole or not at all, so all of them are there or none are. If none are, the first try could still arrive, so it waits an hour before it sends the request again.
 
 **It doesn't overwrite what someone did meanwhile.** For each record that would be replaced, the plan keeps what Atlas held. If that is different just before the request, it stops.
 

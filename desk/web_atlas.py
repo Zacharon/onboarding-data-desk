@@ -97,6 +97,9 @@ def content(ui, plan, now):
                      f"<td>{sum('was' in i for r in plan['requests'] if r['kind'] == k for i in r['items']):,}<td>{plan['already_right'][k]:,}<td>{sum(x['kind'] == k for x in plan['left_out']):,}" for k in KINDS)
     out += (f"<section><h2>{'What was sent' if now['state'] == 'sent' else 'What will be sent'}</h2><p>To <code>{e(plan['address'])}</code>, company number <b>{e(account['company'])}</b>, signed in as <b>{e(account['user'])}</b>.</p>"
             f"<div class=wide><table><tr><th>Kind<th>New<th>Replaced<th>Already right<th>Left out{counts}</table></div></section>")
+    if plan["location_ids"]:
+        rows = ", ".join(f"<b>{e(name)}</b> (number {e(i)})" for name, i in plan["location_ids"].items())
+        out += f"<section><h2>Locations that Atlas already has</h2><p>They are used as they are: {rows}</p></section>"
     if plan["left_out"]:
         rows = "".join(f"<tr><td>{TITLES[x['kind']]} <code>{e(x['id'])}</code><td>{e(ui.say(x['why']))}" for x in plan["left_out"])
         out += f"<section class=wide><h2>Left out</h2><p>These can’t be sent as they are. Approving means going ahead without them.</p><table><tr><th>Record<th>Why{rows}</table></section>"

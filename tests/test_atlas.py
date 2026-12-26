@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest import mock
@@ -190,6 +190,23 @@ class Gate(WithStub):
             self.a.approve(ANN, "H", seen)
         self.assertEqual(self.stub.seen, [])
 
+    def test_a_slow_preparation_does_not_undo_what_was_approved_meanwhile(self):
+        self.loaded()
+        real, later = self.d._tx, []
+
+        def approve_first(commit):
+            with closing(Desk(self.d.folder)) as desk:
+                other = Delivery(desk)
+                self.stub.save("work-orders", [{"title": "W1", "status": "Open"}])
+                later.append(other.prepare(BOT, "H")["digest"])
+                other.approve(ANN, "H", later[0])
+            return real(commit)
+        with mock.patch.object(self.d, "_tx", approve_first), self.assertRaisesRegex(Refused, "while this was being worked out"):
+            self.a.prepare(BOT, "H")
+        self.assertEqual((self.a.latest("H")["digest"], self.a.latest("H")["state"]), (later[0], "being sent"))
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
+
     def test_changed_after_approval_needs_a_new_approval(self):
         self.loaded()
         self.a.prepare(BOT, "H")
@@ -215,8 +232,8 @@ class Gate(WithStub):
         self.approve()
         real = Atlas.send
 
-        def meddle(client, path, text):
-            out = real(client, path, text)
+        def meddle(client, *request):
+            out = real(client, *request)
             self.d.edit(BOT, "H", "work_orders", {**test_desk.WO_MAP, "completed_at": None})
             self.d.approve(ANN, "H", "work_orders", self.d.latest(self.d.file(self.d.project("H"), "work_orders")["id"])["digest"])
             return out
@@ -310,8 +327,8 @@ class Sending(WithStub):
         self.approve()
         real = Atlas.send
 
-        def die(client, path, text):
-            real(client, path, text)
+        def die(client, *request):
+            real(client, *request)
             raise KeyboardInterrupt
         job = jobs.claim(self.d.con, "first", lease=-1)
         with mock.patch.object(Atlas, "send", die), self.assertRaises(KeyboardInterrupt):
@@ -320,6 +337,40 @@ class Sending(WithStub):
         self.work()
         got = self.a.latest("H")
         self.assertEqual(([k for k, _, _ in self.stub.seen], got["state"], got["result"]["matched"]), (["assets", "work-orders"], "sent", 5))
+
+    def test_a_worker_that_wakes_up_after_another_took_over_sends_nothing(self):
+        """The computer sleeps right before a request goes out. By the time it wakes, somebody else has finished the job."""
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        real, asleep = Atlas.send, []
+
+        def sleep_first(client, path, *rest):
+            if "work-orders" in path and not asleep:
+                asleep.append(path)
+                self.later(delivery.LATE + 60)
+                with closing(Desk(self.d.folder)) as other:
+                    other.run_job(jobs.claim(other.con, "second"))
+            return real(client, path, *rest)
+        with mock.patch.object(Atlas, "send", sleep_first), self.assertRaises(jobs.LostLease):
+            self.d.run_job(jobs.claim(self.d.con, "first", lease=3))
+        self.assertEqual((self.titles(), self.a.latest("H")["result"]["matched"]), (["W1", "W2"], 5))
+        self.assertTrue(self.a.check("H")["ok"])
+
+    def test_no_connection_means_nothing_was_sent_so_there_is_no_hour_to_wait(self):
+        self.loaded()
+        real = Atlas.send
+
+        def no_line(client, *request):
+            with mock.patch("http.client.HTTPConnection.connect", side_effect=ConnectionRefusedError):
+                return real(client, *request)
+        with mock.patch.object(Atlas, "send", no_line):
+            got = self.send()
+        self.assertEqual((got["state"], self.stub.seen), ("being sent", []))
+        self.assertIn("nothing was sent", got["error"])
+        self.later(120)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
 
     def test_a_request_that_never_arrived_waits_an_hour_and_is_sent_again_once(self):
         self.loaded()
@@ -443,7 +494,7 @@ class Sending(WithStub):
         self.full([["A", "Pump", "Main", "", "", "Active"], ["B", "Fan", "MAIN", "", "", "Active"], ["C", "Bed", "Annex", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""]])
         self.stub.save("locations", [{"name": "main"}])
         plan = self.a.prepare(BOT, "H")["plan"]
-        self.assertEqual((plan["locations_used_as_they_are"], [json.loads(r["text"]) for r in plan["requests"] if r["kind"] == "locations"]), (["Main"], [[{"name": "Annex"}]]))
+        self.assertEqual((plan["location_ids"], [json.loads(r["text"]) for r in plan["requests"] if r["kind"] == "locations"]), ({"Main": 1}, [[{"name": "Annex"}]]))
         self.approve()
         self.work()
         self.assertEqual(self.a.latest("H")["result"]["differences"], [])
@@ -451,6 +502,39 @@ class Sending(WithStub):
         self.stub.save("locations", [{"name": "Main"}])
         with self.assertRaisesRegex(Refused, "2 locations called Main"):
             self.a.prepare(BOT, "H")
+
+    def test_a_location_that_became_another_one_after_the_approval_stops_the_delivery(self):
+        self.stub.save("locations", [{"name": "Other Site"}, {"name": "North Yard"}])
+        other, approved = self.stub.all("locations")
+        self.full([["A", "Pump", "North Yard", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""]])
+        self.assertEqual(self.a.prepare(BOT, "H")["plan"]["location_ids"], {"North Yard": approved["id"]})
+        self.approve()
+        for names in (["North Yard", "North Yard"], ["North Yard", "Old Yard"], ["Other Site", "Old Yard"]):  # a second one, another one, none
+            with self.subTest(names):
+                self.stub.save("locations", [{"id": r["id"], "name": n} for r, n in zip((other, approved), names, strict=True)])
+                self.work()
+                self.assertEqual((self.a.latest("H")["state"], self.stub.seen), ("stopped", []))
+                self.assertIn("North Yard", self.a.latest("H")["error"])
+                self.approve()
+        self.stub.save("locations", [{"id": other["id"], "name": "Other Site"}, {"id": approved["id"], "name": "North Yard"}])
+        self.work()
+        self.assertEqual(self.a.latest("H")["result"]["differences"], [])
+
+    def test_a_record_at_another_location_with_the_right_name_is_named(self):
+        self.stub.save("locations", [{"name": "Other Site"}, {"name": "North Yard"}])
+        other, _ = self.stub.all("locations")
+        self.full([["A", "Pump", "North Yard", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""]])
+        self.a.prepare(BOT, "H")
+        self.approve()
+        real = Atlas.send
+
+        def rename_at_the_last_moment(client, path, *rest):
+            self.stub.save("locations", [{"id": other["id"], "name": "North Yard"}])
+            return real(client, path, *rest)
+        with mock.patch.object(Atlas, "send", rename_at_the_last_moment):
+            self.work()
+        self.assertEqual([(x["id"], x["what"], x["fields"]) for x in self.a.latest("H")["result"]["differences"]], [("A", "different", ["locationName"])])
+        self.assertEqual([(x["id"], x["what"]) for x in self.a.check("H")["differences"]], [("North Yard", "twice"), ("A", "different")])
 
     def test_a_correction_replaces_the_same_records_after_a_new_approval(self):
         self.loaded()

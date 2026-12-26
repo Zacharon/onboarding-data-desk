@@ -69,6 +69,9 @@ Without a key, open **Import by hand instead** on the same page, or run `python 
 | "Atlas refused the key" | Wrong or expired key, no license, or an account without enough rights | Fix that in Atlas, then approve again |
 | "accepted the assets but they aren't there" | Atlas said yes and saved nothing. Most often a free limit was reached | Search Atlas's server log for the number in the message. Fix the cause, then approve again |
 | "It could still arrive, so it isn't sent again before" | A request got no answer and its records aren't there yet | Leave `serve` running. It looks again at that time and goes on by itself |
+| "doesn't lead to the location in Atlas that it did" | Someone renamed, added or removed a location with that name | Look at the locations in Atlas, then **Prepare again** |
+| "while this was being worked out" | Somebody else prepared or approved a delivery at the same time | Look at what is there now. Nothing was lost |
+| "couldn't be reached, so nothing was sent" | No connection | It tries again by itself, up to five times |
 | "Atlas changed after this was prepared" | Someone added or changed one of these records in Atlas | **Prepare again**, and read it again |
 | "the data changed after this was approved" | An answer, a column or a load changed here | Load again if the page asks for it, then **Prepare again** |
 | "the approval is more than a day old" | It ran out before everything was sent | Read it and approve again. What was sent isn't repeated |
