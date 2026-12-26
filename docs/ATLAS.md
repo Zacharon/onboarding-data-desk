@@ -35,6 +35,12 @@ A second review found four more. They were fixed too, and on the same day the wh
 - **A second copy that nothing could prevent.** The first worker was held after its last look at the clock, for more than an hour by a clock moved forward, while a second one finished. The work order was there twice. The app then showed "Check again", and `atlas check` named it. After the extra one was deleted, the check found everything right.
 - **A record that was already right.** While a correction of one asset was being sent, another asset was changed in Atlas. The result named it: 3 of 4 records as approved.
 
+A third review found seven more, most of them about rare timing. They were fixed, and the whole run was done again on a new copy, with the result in the table. These cases were tried by hand on an empty copy:
+
+- **Two projects with the same work order.** Both were approved for one company. The second sent its order just before the first one's left. The first stopped and named the other project, the order was there once, and the next plan left it alone.
+- **A field that Atlas can't empty.** An import without a location left the old one in place. When the site was then taken out of the customer's file, the app sent nothing and said why before anybody approved.
+- **Somebody else's edit during a lost correction.** A correction was lost on the way, and the work order got another priority in the copy's database. An hour later, by a clock moved forward, the app stopped instead of counting the correction as done. After a new approval the record was as approved.
+
 A script answered the held rows and approved, playing the person. It used the same functions as the web page. The page itself was only tested against the stub.
 
 ## What was not tried
