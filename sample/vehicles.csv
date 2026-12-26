@@ -1,0 +1,12 @@
+Bramble Creek Deliveries - fleet list,,,,,,,,,,,,,
+Unit No,Vehicle,Body Type,Make,Model,Yr,VIN,Plate,Yard,In-Svc Dt,Purchase Price,Odometer,Last Service,Status
+0101,Van 101,Cargo Van,Ford,Transit 250,2019,1FTBW2CM4KKA00101,BCD-4101,North & Main Yard,3/18/2019,"$34,850.00","84,210",9/14/2026,Active
+0102,Van 102,Cargo Van,Ford,Transit 250,2019,1FTBW2CM6KKA00102,BCD-4102,North & Main Yard,3/18/2019,"$34,850.00","91,077",10/2/2026,In Service
+0103,Van 103,Cargo Van,Ram,ProMaster 2500,2021,3C6TRVCG8ME500103,BCD-4103,Harbor Yard,June 2021,"$38,400.00","52,300",8/21/2026,Active
+0104,Box Truck 104,Box Truck,Isuzu,NPR-HD,2018,54DC4W1B2JS800104,BCD-4104,Harbor Yard,11/27/2018,$52k,"118,940",11/5/2026,In Shop
+0105,Box Truck 105,Box Truck,Isuzu,NPR-HD,2020,54DC4W1B7LS200105,BCD-4105,Harbor Yard,2/13/2020,"$55,900.00","73,015",7/30/2026,Active
+0106,Reefer 106,Refrigerated Truck,Hino,268A,2017,5PVNJ8JV3H4S50106,BCD-4106,North & Main Yard,5/22/2017,"$88,250.00","164,502",10/19/2026,Spare
+0107,Trailer 107,Trailer,Wabash,DuraPlate,2016,1JJV532D9GL900107,TRL-2107,Harbor Yard,8/30/2016,"$31,700.00",,6/24/2026,Active
+0108,Van 108,Cargo Van,Ford,Transit 350,2015,1FTSW3XG1FKA00108,BCD-4108,North & Main Yard,4/17/2015,"$31,200.00","201,884",3/3/2026,Sold
+0108,Pickup 108,Pickup,Ford,F-150,2022,1FTFW1E53NKD00108,BCD-4208,Harbor Yard,1/25/2022,"$41,350.00","38,660",9/28/2026,Active
+0109,Pickup 109,Pickup,Chevrolet,Silverado 1500,2023,3GCUDAED5PG100109,BCD-4109,Harbor Yard,5/16/2023,"$44,980.00","27,415",11/12/2026,Active

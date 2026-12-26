@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at TEXT, project_id INTEG
 """
 
 
+def packs():
+    """Every kind of business the app knows, by name. Adding one means adding a file."""
+    return {f.stem: json.loads(f.read_text(encoding="utf-8")) for f in sorted((ROOT / "packs").glob("*.json"))}
+
+
 class Refused(Exception):
     """The request breaks a rule. Nothing was changed."""
 
@@ -388,9 +393,13 @@ class Desk:
         """Do one queued job. Called by workers."""
         self.target.run, self.target.claim = job["dedupe"].split(":")[1], lambda: jobs.check(self.con, job)
         try:
-            {"index": self._index, "load": self._load, "tidy": self._tidy, "undo": self._undo}[job["kind"]](job, before_finish or (lambda: None))
+            {"index": self._index, "load": self._load, "tidy": self._tidy, "undo": self._undo, "atlas": self._atlas}[job["kind"]](job, before_finish or (lambda: None))
         finally:
             self.target.claim = lambda: None
+
+    def _atlas(self, job, before_finish):
+        from .delivery import Delivery
+        Delivery(self).run(job, before_finish)
 
     def _finish(self, job, write, rows=0):
         def go():

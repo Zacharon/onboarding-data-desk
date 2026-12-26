@@ -49,6 +49,24 @@ Just before every try, the worker checks that no other worker has taken over its
 - **The preview can't know what the vendor will refuse.** It counts those rows as created.
 - **One operator, one computer.** The page has no user accounts. The databases and the log are only as private as the folder they are in. The databases hold customer values. The request log doesn't.
 
-## Connecting a real vendor
+## Atlas CMMS is different
+
+Atlas has no idempotency keys and no record versions, and it answers "success" even when it saved nothing. So it doesn't use the outbox above. It has its own sender in `desk/delivery.py`, which sends the records of the local copy.
+
+**A person approves the exact text.** Preparing stores the whole content: every request as the text that will go out, the address, the account, and what is left out. The approval is the SHA-256 of all that. Just before each request the sender checks that the stored text still has that hash, that the approval is less than a day old, and that nothing changed in the project. It sends the stored text and makes nothing new. The command line and scripts have no way to approve.
+
+**An interrupted run doesn't make records twice.** Each request is marked as sent before it leaves. Whoever carries on looks for its records first. Atlas saves a request whole or not at all, so all of them are there or none are. If none are, the first try could still arrive, so it waits an hour before it sends the request again.
+
+**It doesn't overwrite what someone did meanwhile.** For each record that would be replaced, the plan keeps what Atlas held. If that is different just before the request, it stops.
+
+Where it doesn't hold:
+
+- **A request arrives more than an hour late.** Then work orders and locations are there twice, and the readback says so. Assets aren't, because Atlas refuses a second one with the same barcode.
+- **Someone changes a record in the moment between the last look and the request.** The import overwrites it. Atlas offers no way to prevent that.
+- **Someone adds a record with the same name or title in that moment.** The readback shows it as there twice.
+- **The data folder is lost.** It holds Atlas's own IDs for the records. Without it, they count as somebody else's and are left alone.
+- **Someone with full access to this computer** can change the database and the hash together. The approval protects against mistakes and against agents that use the commands, not against that.
+
+## Connecting another vendor
 
 Change `_once`, `_lookup`, `_send` and `read` in `desk/http_target.py`: the addresses, the login and the shape of a record. The outbox, the queue, the report and undo stay. Leave out, in `read`, any field the vendor adds by itself, or the report counts it as a difference. Add the vendor's error codes to `WORDS`. A code that isn't there is shown as "other", because a vendor's own text could contain the token. Then run the tests and the chaos run against a copy of that vendor's behaviour before any customer data goes near it.

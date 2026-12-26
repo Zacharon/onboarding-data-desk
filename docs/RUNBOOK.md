@@ -12,6 +12,15 @@ For the person running a load into a vendor API. Commands use `python`. On a Mac
 
 A data folder remembers its address. For another address, use another folder with `--data`. Back the folder up while the app is stopped, and keep it for as long as you may need to undo: it knows which records are yours.
 
+For Atlas CMMS, leave `DESK_TARGET_URL` empty and set these instead:
+
+| Variable | Meaning |
+|---|---|
+| `DESK_ATLAS_URL` | Where Atlas's API is, such as `https://atlas.example.com/api`. It must be https, except on this computer |
+| `DESK_ATLAS_KEY` | An API key from Atlas. That needs a paid license. It is never saved or shown |
+| `DESK_ATLAS_SESSION` | Instead of a key, the `accessToken` of a sign-in. Only for a test copy on this computer. It lasts 30 minutes |
+| `DESK_ATLAS_TIMEOUT` | Seconds to wait for one answer. Default 120 |
+
 ## Practise with the stand-in
 
 The stand-in is a small vendor API written for this project. It isn't a real product. Terminal 1, on Mac or Linux:
@@ -40,6 +49,31 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 4. **Load.** `serve` starts a worker. You can start more with `python -m desk.worker var-practice --keep-running`.
 5. Answer the held rows and load again until none are left.
 6. Go through [HANDOFF.md](HANDOFF.md) with the customer, then sign off.
+
+## Send to Atlas CMMS
+
+[ATLAS.md](ATLAS.md) says what was tried on the real product and what Atlas can't hold. Start with a test company in Atlas, not the customer's own.
+
+1. Finish the load first. The go-live report has to be ready.
+2. Open **Send to Atlas CMMS** and press **Prepare what would be sent**. This reads Atlas and writes nothing.
+3. Check the address, the company number and the account at the top. Read what is left out and why, and the records.
+4. Tick the box and press **Approve and send**. `serve` starts a worker. The approval lasts a day and covers only what is on the page.
+5. Read the result. It names every record that differs from what was approved.
+
+To compare again later, run `python -m desk atlas check "Project name"`. It changes nothing, and exits with 1 if something differs.
+
+Without a key, open **Import by hand instead** on the same page, or run `python -m desk atlas files "Project name"`. Import the files in the order of their numbers, each one once.
+
+| You see | It means | Do this |
+|---|---|---|
+| "Atlas refused the key" | Wrong or expired key, no license, or an account without enough rights | Fix that in Atlas, then approve again |
+| "accepted the assets but they aren't there" | Atlas said yes and saved nothing. Most often a free limit was reached | Search Atlas's server log for the number in the message. Fix the cause, then approve again |
+| "It could still arrive, so it isn't sent again before" | A request got no answer and its records aren't there yet | Leave `serve` running. It looks again at that time and goes on by itself |
+| "Atlas changed after this was prepared" | Someone added or changed one of these records in Atlas | **Prepare again**, and read it again |
+| "the data changed after this was approved" | An answer, a column or a load changed here | Load again if the page asks for it, then **Prepare again** |
+| "the approval is more than a day old" | It ran out before everything was sent | Read it and approve again. What was sent isn't repeated |
+| "Different" in the result | Atlas holds something else than what was approved | Look at that record in Atlas. To put it back, **Prepare again** and approve |
+| "only part of one request is in Atlas" | This shouldn't happen, because Atlas saves a request whole | Compare those records by hand before you send anything else |
 
 ## Watch
 
@@ -89,7 +123,7 @@ At the bottom of the Go-live report, under **Take the records back out**, tick *
 
 ## For agents and scripts
 
-`python -m desk --help` lists the commands. The ones for scripts are `create`, `add`, `suggest`, `preview`, `load`, `work`, `held` and `report`, and they print JSON. Approving columns, answering held rows, undoing a load and signing off exist only on the web page.
+`python -m desk --help` lists the commands. The ones for scripts are `create`, `add`, `suggest`, `preview`, `load`, `work`, `held`, `report` and `atlas`, and they print JSON. Approving columns, answering held rows, undoing a load, signing off and approving what goes to Atlas exist only on the web page. `work` runs queued loads, and sends to Atlas only what a person has already approved.
 
 `suggest --model claude-sonnet-5-5` adds an AI suggestion through the Claude command line. Only column names are sent. Add `--send-samples` to also send up to four values per column.
 

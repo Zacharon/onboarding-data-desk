@@ -1,0 +1,650 @@
+"""Sending to Atlas CMMS. Every test here runs against a stub (standin/atlas.py), not against the product."""
+import http.client
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_desk  # noqa: E402
+from test_desk import ANN, BOT  # noqa: E402
+
+from desk import atlas, delivery, jobs, mapping, worker  # noqa: E402
+from desk.__main__ import SAMPLE, main, prepare_trial  # noqa: E402
+from desk.atlas import Atlas  # noqa: E402
+from desk.core import Desk, Refused, packs  # noqa: E402
+from desk.delivery import Delivery  # noqa: E402
+from desk.target import Stopped, Unavailable  # noqa: E402
+from desk.web import App  # noqa: E402
+from standin.atlas import AtlasStub  # noqa: E402
+
+FAKE = "-".join(["made", "up", "for", "tests"])
+EQUIPMENT = [["A", "Pump & hose", "2020-01-02", "5", "Active"], ["B", "Bed", "", "", "Active"], ["C", "Fan", "", "70", "Active"]]
+ORDERS = [["W1", "A", "2025-01-05", "2025-01-09", "Closed"], ["W2", "B", "2025-01-06", "", "Open"]]
+FULL = {"equipment": (["Tag", "Name", "Site", "Installed", "Cost", "Status"], {"asset_tag": "Tag", "description": "Name", "site": "Site", "install_date": "Installed", "purchase_cost": "Cost", "status": "Status"}),
+        "work_orders": (["WO", "Tag", "Problem", "Opened", "Closed", "Status", "Priority"], {"wo_number": "WO", "asset_tag": "Tag", "description": "Problem", "opened_at": "Opened", "completed_at": "Closed", "status": "Status", "priority": "Priority"})}
+
+
+class WithStub(test_desk.Base):
+    """Each test gets its own empty stub. Waits are recorded, not slept."""
+
+    def setUp(self):
+        self.stub, self.waits = AtlasStub(FAKE, hang=0.4), []
+        threading.Thread(target=self.stub.server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(self.stub.server.server_close)
+        self.addCleanup(self.stub.server.shutdown)
+        for p in (mock.patch.dict(os.environ, {"DESK_ATLAS_URL": self.stub.url, "DESK_ATLAS_KEY": FAKE, "DESK_ATLAS_TIMEOUT": "20"}),
+                  mock.patch.object(Atlas, "sleep", staticmethod(self.waits.append))):
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+
+    def loaded(self, eq=EQUIPMENT, wo=ORDERS, name="H"):
+        self.ready(eq, wo, name)
+        self.load(name)
+        self.assertTrue(self.d.report(name)["go"], [c for c in self.d.report(name)["checks"] if not c["ok"]])
+
+    def full(self, eq, wo, name="H"):
+        """Files with a site, a problem text and a priority as well."""
+        self.d.create(BOT, name, as_of="2026-12-01")
+        for entity, rows in (("equipment", eq), ("work_orders", wo)):
+            header, picks = FULL[entity]
+            self.d.add_file(BOT, name, entity, test_desk.write(self.dir / f"{name}-{entity}.csv", header, rows))
+            self.d.approve(ANN, name, entity, self.d.edit(BOT, name, entity, picks)["digest"])
+        self.load(name)
+        self.assertTrue(self.d.report(name)["go"], [c for c in self.d.report(name)["checks"] if not c["ok"]])
+
+    @property
+    def a(self):
+        return Delivery(self.d)
+
+    def approve(self, name="H"):
+        self.a.approve(ANN, name, self.a.latest(name)["digest"])
+
+    def work(self):
+        """Let a worker do what it can now, without waiting for jobs that have to wait."""
+        n = 0
+        while job := jobs.claim(self.d.con, "t"):
+            n += 1
+            try:
+                self.d.run_job(job)
+            except Stopped as x:
+                jobs.stop(self.d.con, job, x)
+            except Unavailable as x:
+                jobs.fail(self.d.con, job, x, x.not_before)
+        return n
+
+    def send(self, name="H"):
+        self.a.prepare(BOT, name)
+        self.approve(name)
+        self.work()
+        return self.a.latest(name)
+
+    def imports(self, kind=None):
+        return [r for k, rows, _ in self.stub.seen for r in rows if kind in (None, k)]
+
+    def later(self, seconds):
+        """Move the clock forward for this app, and let a waiting job run."""
+        then = time.time() + seconds
+        p = mock.patch.object(time, "time", lambda: then)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def titles(self):
+        return sorted(r["title"] for r in self.stub.all("work-orders"))
+
+
+class Format(test_desk.Base):
+    """What a clean record turns into."""
+
+    def rows(self, eq, wo=(), pack="facility"):
+        blank = {e: dict.fromkeys(packs()[pack]["entities"][e]["fields"]) for e in packs()[pack]["entities"]}
+        one = {"facility": ("equipment", "work_orders"), "fleet": ("vehicles", "repair_orders")}[pack]
+        keys = [packs()[pack]["entities"][e]["key"] for e in one]
+        stored = {e: [{"key": r[k], "row_no": n, "data": {**blank[e], **r}} for n, r in enumerate(rows, 2)] for e, k, rows in zip(one, keys, (eq, wo), strict=True)}
+        return atlas.build(packs()[pack], stored, {e: f"{e}.csv" for e in one})
+
+    def test_facts_without_a_field_are_kept_as_text_and_never_sent_as_a_wrong_date(self):
+        rows, left = self.rows([{"asset_tag": "000041", "description": "Pump", "install_date": "2019-03-18", "purchase_cost": "2850.00", "status": "retired"}],
+                               [{"wo_number": "W1", "asset_tag": "000041", "description": "Leak", "priority": "emergency", "status": "completed", "opened_at": "2026-01-14", "completed_at": "2026-01-16", "labor_hours": "1.5"}])
+        self.assertEqual(left, [])
+        self.assertEqual(rows["assets"][0]["body"], {"name": "Pump (000041)", "barCode": "000041", "acquisitionCost": 2850.0, "status": "Down", "archived": "Yes",
+                                                     "additionalInfos": "Status in the old system: retired\nInstalled: 2019-03-18\nSource: equipment.csv, row 2"})
+        self.assertEqual(rows["work-orders"][0]["body"], {"title": "W1: Leak", "assetName": "Pump (000041)", "priority": "High", "status": "Complete", "archived": "No",
+                                                          "description": "Priority in the old system: emergency\nOpened: 2026-01-14\nCompleted: 2026-01-16\nLabor hours: 1.5\nSource: work_orders.csv, row 2"})
+
+    def test_text_that_atlas_would_change_is_left_out_with_everything_that_points_to_it(self):
+        rows, left = self.rows([{"asset_tag": "A", "description": "Valve <b>old</b>"}, {"asset_tag": "B", "description": "x" * 300}, {"asset_tag": "C", "description": "Flow <5 psi & rising"}],
+                               [{"wo_number": "W1", "asset_tag": "A"}, {"wo_number": "W2", "asset_tag": "C"}])
+        self.assertEqual([(x["kind"], x["id"]) for x in left], [("assets", "A"), ("assets", "B"), ("work-orders", "W1")])
+        self.assertIn("web code", left[0]["why"])
+        self.assertIn("longer than the 255", left[1]["why"])
+        self.assertEqual([r["id"] for r in rows["assets"] + rows["work-orders"]], ["C", "W2"])
+        self.assertEqual(rows["work-orders"][0]["body"]["assetName"], "Flow &lt;5 psi &amp; rising (C)", "a link has to be spelled the way Atlas stores the name")
+
+    def test_every_word_a_pack_allows_has_a_word_in_atlas(self):
+        for name, pack in packs().items():
+            for kind, spec in pack["atlas"].items():
+                fields = pack["entities"][spec["entity"]]["fields"]
+                for field, w in spec["words"].items():
+                    known = {"status": atlas.WORDS[kind], "priority": atlas.PRIORITIES, "archived": {"Yes": 1, "No": 0}}.get(field)
+                    self.assertEqual(set(w["to"]), set(fields[w["from"]]["values"]), (name, kind, field))
+                    self.assertTrue(known is None or {*w["to"].values(), w["blank"]} <= set(known), (name, kind, field))
+                    self.assertTrue(set(w.get("note", [])) <= {*w["to"], ""}, (name, kind, field))
+                for src in [*spec["fields"].values(), *(f for _, f in spec["notes"]), spec["text"], *([spec["asset"]] if "asset" in spec else [])]:
+                    self.assertIn(src, fields, (name, kind))
+                said = {*spec["fields"].values(), *(f for _, f in spec["notes"]), *(w["from"] for w in spec["words"].values()), spec["text"], spec.get("asset"), pack["entities"][spec["entity"]]["key"]}
+                self.assertEqual(set(fields) - said, set(), f"{name} {kind}: facts that would be lost without a word")
+
+    def test_a_file_keeps_zeros_and_things_that_look_like_dates(self):
+        from openpyxl import load_workbook
+        rows, _ = self.rows([{"asset_tag": "000041", "description": 'Pipe 5" & hose', "serial_number": "3-4", "purchase_cost": "2850.10"}])
+        file = atlas.workbook("assets", rows["assets"])
+        head, line = ([c.value for c in r] for r in load_workbook(BytesIO(file)).active.iter_rows())
+        got = dict(zip(head, line, strict=True))
+        self.assertEqual((got["Barcode"], got["Serial Number"], got["Acquisition cost"], got["Name"]), ("000041", "3-4", 2850.1, 'Pipe 5" & hose (000041)'))
+        self.assertEqual(got["Additional Information"], "Status in the old system: not given\nSource: equipment.csv, row 2")
+        self.assertEqual(atlas.workbook("assets", rows["assets"]), file, "the same rows always give the same file")
+
+
+class Gate(WithStub):
+    """Only a person can approve, and only what they were looking at."""
+
+    def test_nothing_is_written_before_a_person_approves(self):
+        self.loaded()
+        plan = self.a.prepare(BOT, "H")
+        self.assertEqual(plan["state"], "waiting for approval")
+        self.assertEqual(self.work(), 0)
+        with self.assertRaises(Refused):
+            self.a.approve(BOT, "H", plan["digest"])
+        self.assertEqual((self.stub.seen, self.work()), ([], 0))
+        self.a.approve(ANN, "H", plan["digest"])
+        self.work()
+        self.assertEqual(self.a.latest("H")["state"], "sent")
+        self.assertEqual([len(self.stub.all(k)) for k in atlas.KINDS], [0, 3, 2])
+
+    def test_what_is_sent_is_the_approved_text_letter_for_letter(self):
+        self.loaded()
+        got = self.send()
+        self.assertEqual([json.loads(r["text"]) for r in got["plan"]["requests"]], [rows for _, rows, _ in self.stub.seen])
+        self.assertTrue(all(r["text"].isascii() for r in got["plan"]["requests"]))
+        self.assertEqual(got["result"]["matched"], 5)
+        self.assertEqual(got["result"]["differences"], [])
+
+    def test_an_approval_for_older_content_is_refused(self):
+        self.loaded()
+        seen = self.a.prepare(BOT, "H")["digest"]
+        self.stub.save("assets", [{"name": "Pump & hose (A)", "barCode": "A"}])  # somebody adds the same one in Atlas
+        self.a.prepare(BOT, "H")
+        with self.assertRaisesRegex(Refused, "changed since you opened it"):
+            self.a.approve(ANN, "H", seen)
+        self.assertEqual(self.stub.seen, [])
+
+    def test_changed_after_approval_needs_a_new_approval(self):
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        self.d.edit(BOT, "H", "equipment", {**test_desk.EQ_MAP, "purchase_cost": None})  # a new choice of columns
+        self.d.approve(ANN, "H", "equipment", self.d.latest(self.d.file(self.d.project("H"), "equipment")["id"])["digest"])
+        self.work()
+        now = self.a.latest("H")
+        self.assertEqual((now["state"], now["current"], self.stub.seen), ("stopped", False, []))
+        self.assertIn("data changed", now["error"])
+        with self.assertRaisesRegex(Refused, "data changed"):
+            self.approve()
+        self.load()
+        self.assertEqual(self.a.prepare(BOT, "H")["state"], "waiting for approval")
+        self.assertEqual((self.work(), self.stub.seen), (0, []))
+        self.approve()
+        self.work()
+        self.assertEqual([r.get("acquisitionCost") for r in self.imports("assets")], [None] * 3)
+
+    def test_changed_between_two_requests_stops_the_rest(self):
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        real = Atlas.send
+
+        def meddle(client, path, text):
+            out = real(client, path, text)
+            self.d.edit(BOT, "H", "work_orders", {**test_desk.WO_MAP, "completed_at": None})
+            self.d.approve(ANN, "H", "work_orders", self.d.latest(self.d.file(self.d.project("H"), "work_orders")["id"])["digest"])
+            return out
+        with mock.patch.object(Atlas, "send", meddle):
+            self.work()
+        self.assertEqual([k for k, _, _ in self.stub.seen], ["assets"])
+        self.assertIn("data changed", self.a.latest("H")["error"])
+
+    def test_text_changed_in_the_database_is_not_sent(self):
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        con = sqlite3.connect(self.d.folder / "desk.db")
+        con.execute("UPDATE deliveries SET body=REPLACE(body,'Pump','Bomb')")
+        con.commit()
+        con.close()
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.stub.seen), ("stopped", []))
+        self.assertIn("isn't what a person approved", self.a.latest("H")["error"])
+
+    def test_an_approval_runs_out_and_covers_one_address_and_one_account(self):
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        self.stub.who["companyId"] = 2
+        self.work()
+        self.assertIn("another account", self.a.latest("H")["error"])
+        self.stub.who["companyId"] = 1
+        self.approve()
+        with mock.patch.dict(os.environ, {"DESK_ATLAS_URL": self.stub.url.replace("127.0.0.1", "localhost")}):
+            self.work()
+        self.assertIn("another address", self.a.latest("H")["error"])
+        self.approve()
+        self.later(25 * 3600)
+        self.work()
+        self.assertIn("more than a day old", self.a.latest("H")["error"])
+        self.assertEqual(self.stub.seen, [])
+
+    def test_unanswered_rows_block_a_delivery(self):
+        self.ready([["A", "Pump", "2020-01-02", "$5k", "Active"]], ORDERS[:1])
+        self.load()
+        with self.assertRaisesRegex(Refused, "go-live report"):
+            self.a.prepare(BOT, "H")
+
+    def test_the_command_line_can_prepare_and_check_but_not_approve(self):
+        self.loaded()
+        data, out = str(self.d.folder), {}
+        for what in ("files", "prepare", "check"):
+            text = StringIO()
+            with redirect_stdout(text):
+                code = main(["--data", data, "atlas", what, "H", "--out", str(self.dir / "files")])
+            out[what] = (code, json.loads(text.getvalue()))
+        self.assertEqual([c for c, _ in out.values()], [0, 0, 1])
+        self.assertEqual(out["check"][1]["differences"][0]["what"], "missing")
+        self.assertEqual(sorted(p.name for p in (self.dir / "files").iterdir()), ["2-assets.xlsx", "3-work-orders.xlsx"])
+        for what in ("approve", "send"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                main(["--data", data, "atlas", what, "H"])
+        self.assertEqual((worker.work(self.d.folder), self.stub.seen), (0, []))
+
+
+class Sending(WithStub):
+    def test_a_second_run_sends_nothing(self):
+        self.loaded()
+        done = self.send()
+        with self.assertRaisesRegex(Refused, "already been sent"):
+            self.a.approve(ANN, "H", done["digest"])
+        n = len(self.stub.seen)
+        again = self.a.prepare(BOT, "H")
+        self.assertEqual((again["state"], again["plan"]["already_right"]), ("nothing to send", {"locations": 0, "assets": 3, "work-orders": 2}))
+        with self.assertRaisesRegex(Refused, "nothing to send"):
+            self.approve()
+        self.assertEqual((self.work(), len(self.stub.seen)), (0, n))
+        self.assertTrue(self.a.check("H")["ok"])
+
+    def test_a_lost_answer_never_makes_a_record_twice(self):
+        for fault in ("error_after_save", "drop_after_save", "timeout_after_save"):
+            with self.subTest(fault), mock.patch.dict(os.environ, {"DESK_ATLAS_TIMEOUT": "0.2" if "timeout" in fault else "20"}):
+                name = f"H{fault}"
+                self.loaded([[f"{fault}{t}", *r] for t, *r in EQUIPMENT], [[f"{fault}{w}", f"{fault}{t}", *r] for w, t, *r in ORDERS], name)
+                self.stub.next = [None, fault]
+                before = len(self.stub.all("work-orders"))
+                got = self.send(name)
+                self.assertEqual((got["state"], got["result"]["differences"], self.stub.next), ("sent", [], []))
+                self.assertEqual(len(self.stub.all("work-orders")) - before, 2)
+
+    def test_an_interrupted_run_carries_on_without_repeating(self):
+        """The worker dies right after a request went out. The next one finds the records and sends only what is left."""
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        real = Atlas.send
+
+        def die(client, path, text):
+            real(client, path, text)
+            raise KeyboardInterrupt
+        job = jobs.claim(self.d.con, "first", lease=-1)
+        with mock.patch.object(Atlas, "send", die), self.assertRaises(KeyboardInterrupt):
+            self.d.run_job(job)
+        self.assertEqual([k for k, _, _ in self.stub.seen], ["assets"])
+        self.work()
+        got = self.a.latest("H")
+        self.assertEqual(([k for k, _, _ in self.stub.seen], got["state"], got["result"]["matched"]), (["assets", "work-orders"], "sent", 5))
+
+    def test_a_request_that_never_arrived_waits_an_hour_and_is_sent_again_once(self):
+        self.loaded()
+        self.stub.next = [None, "drop_before_save"]
+        got = self.send()
+        self.assertEqual(got["state"], "being sent")
+        self.assertIn("could still arrive", got["error"])
+        self.assertEqual((self.work(), self.titles()), (0, []))
+        with self.assertRaisesRegex(Refused, "still being sent"):
+            self.a.prepare(BOT, "H")
+        self.later(delivery.LATE + 60)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
+
+    def test_a_request_that_arrives_late_is_found_and_not_sent_again(self):
+        self.loaded()
+        self.stub.next = [None, "late_save"]
+        with mock.patch.dict(os.environ, {"DESK_ATLAS_TIMEOUT": "0.1"}):
+            self.assertEqual(self.send()["state"], "being sent")
+        for _ in range(200):
+            if self.titles():
+                break
+            threading.Event().wait(0.02)
+        self.later(delivery.LATE + 60)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
+
+    def test_accepted_but_not_saved_is_not_called_done(self):
+        self.loaded()
+        self.stub.next = ["accepted_not_saved"]
+        got = self.send()
+        self.assertEqual(got["state"], "stopped")
+        self.assertIn("accepted the assets but they aren't there", got["error"])
+        self.assertIn(got["plan"]["requests"][0]["path"].split("=")[1], got["error"])
+        with self.assertRaisesRegex(Refused, "could still arrive"):
+            self.a.prepare(BOT, "H")
+        self.approve()  # too early, so it waits for the rest of the hour
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], len(self.stub.seen)), ("being sent", 1))
+        self.later(delivery.LATE + 60)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], len(self.stub.all("assets"))), ("sent", 3))
+
+    def test_a_save_that_shows_up_later_is_waited_for(self):
+        self.loaded()
+        self.stub.next = ["saved_later"]
+        with mock.patch.object(Atlas, "sleep", staticmethod(lambda s: threading.Event().wait(0.05))):
+            self.assertEqual(self.send()["state"], "sent")
+        self.assertEqual(len(self.stub.all("assets")), 3)
+
+    def test_a_refusal_stops_at_once_and_only_the_rest_is_tried_again(self):
+        self.loaded()
+        self.stub.next = [None, "refused"]
+        got = self.send()
+        self.assertEqual((got["state"], got["requests_done"]), ("stopped", 1))
+        self.assertIn("Access Denied", got["error"])
+        self.approve()
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], [k for k, _, _ in self.stub.seen]), ("sent", ["assets", "work-orders", "work-orders"]))
+        self.assertEqual((len(self.stub.all("assets")), self.titles()), (3, ["W1", "W2"]))
+
+    def test_too_many_requests_waits_and_carries_on(self):
+        self.loaded()
+        self.stub.next = ["rate_limit"]
+        self.assertEqual(self.send()["state"], "being sent")
+        self.later(70)
+        self.work()
+        self.assertEqual(self.a.latest("H")["state"], "sent")
+
+    def test_a_record_that_reads_back_differently_is_named(self):
+        for fault, field in (("changes_text", "description"), ("changes_cost", "acquisitionCost")):
+            with self.subTest(fault):
+                name = f"H{fault}"
+                self.loaded([[f"{fault}{t}", *r] for t, *r in EQUIPMENT], [[f"{fault}{w}", f"{fault}{t}", *r] for w, t, *r in ORDERS], name)
+                self.stub.next = [None, fault] if field == "description" else [fault]
+                got = self.send(name)
+                self.assertEqual([(x["what"], x["fields"]) for x in got["result"]["differences"]], [("different", [field])])
+                self.assertEqual(got["result"]["matched"], 4)
+                self.assertFalse(self.a.check(name)["ok"])
+
+    def test_missing_doubled_and_wrongly_linked_records_are_named(self):
+        self.loaded()
+        self.send()
+        orders, assets = self.stub.rows["work-orders"], self.stub.rows["assets"]
+        first, second = sorted(orders)
+        wrong = next(a for a in assets.values() if a["barCode"] == "C")
+        orders[second]["asset"] = {"id": wrong["id"], "name": orders[second]["asset"]["name"]}  # the right name on another asset
+        orders[99] = {**orders[first], "id": 99}
+        del assets[next(i for i, a in assets.items() if a["barCode"] == "B")]
+        got = self.a.check("H")
+        self.assertEqual([(x["id"], x["what"], x["fields"]) for x in got["differences"]], [("B", "missing", []), ("W1", "twice", []), ("W2", "different", ["assetName"])])
+
+    def test_a_link_with_an_and_sign_reaches_the_right_records(self):
+        self.full([["A", "Pump & hose", "Main & Oak", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", "High"]])
+        got = self.send()
+        self.assertIn(atlas.LINKED, got["plan"]["notes"])
+        self.assertEqual((got["state"], got["result"]["differences"], got["result"]["with_web_codes"]), ("sent", [], 2))
+        self.assertEqual(self.stub.all("work-orders")[0]["asset"]["id"], self.stub.all("assets")[0]["id"])
+        self.assertEqual(self.stub.all("assets")[0]["location"]["name"], "Main &amp; Oak")
+
+    def test_records_from_someone_else_are_left_alone(self):
+        self.loaded()
+        self.stub.save("assets", [{"name": "Their pump", "barCode": "A"}])
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual([(x["kind"], x["id"]) for x in plan["left_out"]], [("assets", "A"), ("work-orders", "W1")])
+        self.approve()
+        self.work()
+        self.assertEqual(next(a["name"] for a in self.stub.all("assets") if a["barCode"] == "A"), "Their pump")
+        self.assertEqual(self.titles(), ["W2"])
+
+    def test_a_record_added_in_atlas_after_the_approval_stops_the_delivery(self):
+        self.loaded()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        self.stub.save("assets", [{"name": "Their fan", "barCode": "C"}])
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.stub.seen), ("stopped", []))
+        self.assertIn("Atlas changed after this was prepared (C)", self.a.latest("H")["error"])
+
+    def test_an_existing_location_is_used_and_two_with_one_name_are_refused(self):
+        self.full([["A", "Pump", "Main", "", "", "Active"], ["B", "Fan", "MAIN", "", "", "Active"], ["C", "Bed", "Annex", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""]])
+        self.stub.save("locations", [{"name": "main"}])
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual((plan["locations_used_as_they_are"], [json.loads(r["text"]) for r in plan["requests"] if r["kind"] == "locations"]), (["Main"], [[{"name": "Annex"}]]))
+        self.approve()
+        self.work()
+        self.assertEqual(self.a.latest("H")["result"]["differences"], [])
+        self.assertEqual([r["name"] for r in self.stub.all("locations")], ["main", "Annex"])
+        self.stub.save("locations", [{"name": "Main"}])
+        with self.assertRaisesRegex(Refused, "2 locations called Main"):
+            self.a.prepare(BOT, "H")
+
+    def test_a_correction_replaces_the_same_records_after_a_new_approval(self):
+        self.loaded()
+        self.send()
+        ids = {a["barCode"]: a["id"] for a in self.stub.all("assets")}
+        self.d.edit(BOT, "H", "equipment", {**test_desk.EQ_MAP, "purchase_cost": None})
+        self.d.approve(ANN, "H", "equipment", self.d.latest(self.d.file(self.d.project("H"), "equipment")["id"])["digest"])
+        self.load()
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual([i["id"] for r in plan["requests"] for i in r["items"]], ["A", "C"])
+        self.assertEqual([i["was"]["acquisitionCost"] for r in plan["requests"] for i in r["items"]], [5.0, 70.0])
+        self.assertIn(atlas.UPDATES, plan["notes"])
+        self.approve()
+        self.work()
+        got = self.a.latest("H")
+        self.assertEqual((got["state"], got["result"]["differences"]), ("sent", []))
+        self.assertEqual({a["barCode"]: a["id"] for a in self.stub.all("assets")}, ids)
+
+    def choose(self, entity, **picks):
+        """A person changes which columns are used, and loads again."""
+        self.d.approve(ANN, "H", entity, self.d.edit(BOT, "H", entity, {**FULL[entity][1], **picks})["digest"])
+        self.load()
+
+    def sent(self, got):
+        return [(r["kind"], [i["id"] for i in r["items"]]) for r in got["plan"]["requests"]]
+
+    def test_a_new_name_for_an_asset_doesnt_disturb_its_work_orders(self):
+        self.full([["A", "Pump", "", "", "", "Active"], ["B", "", "", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", "High"], ["W2", "B", "Noise", "2025-01-06", "", "Open", ""]])
+        self.assertEqual(self.send()["result"]["differences"], [])
+        self.choose("equipment", description=None)
+        self.assertEqual(self.sent(self.a.prepare(BOT, "H")), [("assets", ["A"])], "the work order shows the new name by itself")
+        self.choose("work_orders", priority=None)
+        got = self.send()
+        self.assertEqual(self.sent(got), [("assets", ["A"]), ("work-orders", ["W1"])])
+        self.assertEqual((got["state"], got["error"], got["result"]["differences"]), ("sent", None, []))
+        self.assertEqual([(o["priority"], o["asset"]["name"]) for o in self.stub.all("work-orders")], [("NONE", "A"), ("NONE", "B")])
+
+    def test_a_work_order_moved_to_another_asset_is_sent_again(self):
+        self.ready([["A", "Pump", "", "", "Active"], ["B", "Fan", "", "", "Active"]], [["W1", "AA", "2025-01-05", "", "Open"], ["W2", "B", "2025-01-06", "", "Open"]])
+        self.load()
+        self.d.decide(ANN, "H", "work_orders", [2], "asset_tag", "set", "a slip of the pen", "A")
+        self.load()
+        self.assertEqual([o["asset"]["name"] for o in self.send() and self.stub.all("work-orders")], ["Pump (A)", "Fan (B)"])
+        self.d.take_back(ANN, "H", self.d.decisions("H")[0]["id"])
+        self.load()
+        self.d.decide(ANN, "H", "work_orders", [2], "asset_tag", "set", "the customer looked again", "B")
+        self.load()
+        got = self.send()
+        self.assertEqual((self.sent(got), got["result"]["differences"]), ([("work-orders", ["W1"])], []))
+        self.assertEqual([o["asset"]["name"] for o in self.stub.all("work-orders")], ["Fan (B)", "Fan (B)"])
+
+    def test_an_asset_with_a_name_that_is_taken_is_left_out(self):
+        """A work order finds its asset by name, so with two of them it could end up on somebody else's."""
+        self.loaded()
+        self.stub.save("assets", [{"name": "Pump & hose (A)", "barCode": "9"}])
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual([(x["kind"], x["id"]) for x in plan["left_out"]], [("assets", "A"), ("work-orders", "W1")])
+
+    def test_somebody_working_on_a_record_that_would_be_replaced_stops_it(self):
+        self.loaded()
+        self.send()
+        self.d.edit(BOT, "H", "equipment", {**test_desk.EQ_MAP, "purchase_cost": None})
+        self.d.approve(ANN, "H", "equipment", self.d.latest(self.d.file(self.d.project("H"), "equipment")["id"])["digest"])
+        self.load()
+        self.a.prepare(BOT, "H")
+        self.approve()
+        asset = next(a for a in self.stub.rows["assets"].values() if a["barCode"] == "A")
+        asset.update(teams=["Night shift"], updatedAt="2026-12-01T00:00:00Z")
+        n = len(self.stub.seen)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], len(self.stub.seen)), ("stopped", n))
+        self.assertIn("Atlas changed", self.a.latest("H")["error"])
+
+    def test_many_records_go_in_requests_of_a_hundred(self):
+        self.loaded([[f"T{i:03}", "x", "", "9", "Active"] for i in range(230)], [[f"W{i:03}", f"T{i:03}", "2025-01-05", "", "Open"] for i in range(230)])
+        got = self.send()
+        self.assertEqual([len(rows) for _, rows, _ in self.stub.seen], [100, 100, 30] * 2)
+        self.assertEqual((got["result"]["records"], got["result"]["differences"]), (460, []))
+
+
+class Address(unittest.TestCase):
+    def test_a_key_never_crosses_the_network_in_the_open(self):
+        for url, kw in [("http://atlas.example/api", {"key": "k"}), ("https://a:b@atlas.example/api", {"key": "k"}), ("https://atlas.example/api?x=1", {"key": "k"}),
+                        ("ftp://atlas.example", {"key": "k"}), ("https://atlas.example/api", {}), ("https://atlas.example/api", {"session": "s"}), ("https://atlas.example/api", {"key": "k\nX: y"})]:
+            with self.subTest(url, **kw), self.assertRaises(ValueError):
+                Atlas(url, **kw)
+        Atlas("https://atlas.example/api", key="k")
+        Atlas("http://localhost:8080", session="s")
+
+    def test_the_key_is_not_repeated_from_an_answer(self):
+        self.assertNotIn(FAKE, Atlas("http://localhost", key=FAKE)._say({"message": f"bad key {FAKE}"}))
+
+
+class Page(WithStub):
+    """What a person sees and presses, over HTTP."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = App(self.d.folder, "Ann")
+        threading.Thread(target=self.app.server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(self.app.server.server_close)
+        self.addCleanup(self.app.server.shutdown)
+
+    def ask(self, path, fields=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.app.port, timeout=20)
+        body = None if fields is None else urlencode({**fields, "form": self.app.form})
+        c.request("GET" if body is None else "POST", path, body, {"Cookie": f"desk={self.app.key}", "Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        return r.status, r.read(), r.headers
+
+    def see(self, path="/p/H/atlas"):
+        code, page, _ = self.ask(path)
+        self.assertEqual(code, 200)
+        return page.decode()
+
+    def test_a_person_reads_everything_approves_and_sees_the_result(self):
+        self.full([["A", "Pump & hose", "Main", "2020-01-02", "5", "Active"], ["B", "Bed", "Main", "", "", "Active"]], [["W1", "A", "Leak at joint", "2025-01-05", "2025-01-09", "Closed", "STAT"]])
+        self.assertIn("Prepare what would be sent", self.see())
+        self.assertEqual(self.ask("/p/H/atlas/prepare", {})[0], 303)
+        page = self.see()
+        import html
+        shown = html.unescape(page)
+        for r in self.a.latest("H")["plan"]["requests"]:
+            self.assertIn(r["text"], shown, "the exact text of every request has to be on the page")
+            self.assertIn(self.stub.url + r["path"], shown)
+        for text in ("Approve and send 4 records", "stub@not-atlas.example", "Completed On is left empty", "Leak at joint"):
+            self.assertIn(text, shown)
+        seen = re.search(r"name=seen value=(\w+)", page)[1]
+        _, _, head = self.ask("/p/H/atlas/approve", {"seen": seen})
+        self.assertIn("tick%20the%20box", head["Location"])
+        _, _, head = self.ask("/p/H/atlas/approve", {"seen": "0" * 64, "read": "yes"})
+        self.assertIn("changed%20since%20you%20opened", head["Location"])
+        self.assertEqual(self.stub.seen, [])
+        self.assertEqual(self.ask("/p/H/atlas/approve", {"seen": seen, "read": "yes"})[2]["Location"], "/p/H/atlas")
+        for _ in range(500):
+            if self.a.latest("H")["state"] == "sent":
+                break
+            threading.Event().wait(0.02)
+        page = self.see()
+        self.assertIn("4 of 4 records are in Atlas as approved", page)
+        self.assertIn("Approved by Ann", page)
+        self.assertNotIn("Approve and send", page)
+
+    def test_customer_text_is_never_run_and_what_is_left_out_is_named(self):
+        self.loaded([["A", "<script>alert(1)</script>", "", "", "Active"], ["B", "Fan", "", "", "Active"]], [["W2", "B", "2025-01-06", "", "Open"]])
+        self.ask("/p/H/atlas/prepare", {})
+        page = self.see()
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("web code", page)
+        self.assertIn("Left out", page)
+
+    def test_the_files_can_be_saved_without_an_address(self):
+        self.loaded()
+        with mock.patch.dict(os.environ, {"DESK_ATLAS_URL": ""}):
+            code, data, head = self.ask("/p/H/atlas/file/2-assets.xlsx")
+            self.assertEqual((code, data[:2], head["Content-Disposition"]), (200, b"PK", 'attachment; filename="2-assets.xlsx"'))
+            self.assertEqual(self.ask("/p/H/atlas/file/passwords.txt")[0], 404)
+            self.assertIn("DESK_ATLAS_URL", self.ask("/p/H/atlas/prepare", {})[2]["Location"])
+        self.assertEqual(self.stub.seen, [])
+
+
+class WholeRun(unittest.TestCase):
+    def test_messy_files_of_every_pack_reach_the_stub(self):
+        """The same run that docs/ATLAS.md reports for a real copy, here against the stub."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DESK_")}
+        r = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "evals.atlas_run"], cwd=SAMPLE.parent, env=env, capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        self.assertIn("NOT the product", r.stdout)
+        self.assertEqual([x for x in packs() if f"\n{x}\n" not in r.stdout], [], "a pack without a run")
+
+
+class Fleet(WithStub):
+    """The second business, added as data."""
+
+    def test_the_rules_find_every_column_of_the_sample(self):
+        for name, pack in packs().items():
+            d = Desk(self.dir / name)
+            self.addCleanup(d.close)
+            project = prepare_trial(self.dir / name, name)
+            for entity in pack["entities"]:
+                got = d.latest(d.file(d.project(project), entity)["id"])["body"]
+                empty = [f for f, c in got["columns"].items() if c is None]
+                self.assertEqual(empty, ["install_date"] if entity == "equipment" else [], (name, entity))
+                self.assertEqual([c for c in json.loads(d.file(d.project(project), entity)["columns"]) if c not in got["columns"].values()], ["In-Svc Dt"] if entity == "equipment" else [])
+
+    def test_words_of_the_trade_are_known(self):
+        fields = packs()["fleet"]["entities"]["repair_orders"]["fields"]
+        self.assertEqual(mapping.suggest_values(fields["repair_type"], ["PM A", "Road Call", "Tires", "Alignment"]), {"pm a": "preventive", "road call": "repair", "tires": "tires", "alignment": None})
+
+    def test_a_pack_can_be_chosen_on_the_command_line(self):
+        with redirect_stdout(StringIO()):
+            self.assertEqual(main(["--data", str(self.dir / "cli"), "create", "F", "--pack", "fleet"]), 0)
+            self.assertEqual(main(["--data", str(self.dir / "cli"), "add", "F", "vehicles", str(SAMPLE / "vehicles.csv"), "--expected-rows", "10"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

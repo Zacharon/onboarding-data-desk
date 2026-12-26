@@ -150,7 +150,7 @@ def clean_int(text):
     m = re.fullmatch(r"(\d+)\s*(years|year|yrs|yr)\.?", word)
     if m:
         return int(m[1]) * 12
-    raise Problem("bad_number", f"'{text}' isn't a clear number of months")
+    raise Problem("bad_number", f"'{text}' isn't a clear whole number")
 
 
 def clean(raw, spec, as_of, date_rule=None, value_map=None):

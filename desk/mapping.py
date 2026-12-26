@@ -16,6 +16,7 @@ from datetime import date
 from . import clean
 
 # The author saw public government dataset headers before writing these rules.
+# A pack can bring its own: "aliases" on a field, and "words" on a list of allowed values.
 ALIASES = {
     "asset_tag": ["asset tag", "asset id", "asset number", "asset no", "asset", "equipment id", "equipment number", "equipment no", "equip id", "equip no", "equip number", "tag number", "tag no", "tag", "unit number", "unit no", "control number", "cmms id", "device id", "inventory number"],
     "description": ["description", "desc", "equipment description", "asset description", "problem description", "work description", "problem", "item", "asset name", "equipment name", "name", "request details", "complaint"],
@@ -92,7 +93,7 @@ def suggest_by_rules(fields, columns, as_of=date(2100, 1, 1)):
         for c in columns:
             w = words(c["name"])
             best = 0.0
-            for rank, alias in enumerate(ALIASES[f]):
+            for rank, alias in enumerate(spec.get("aliases") or ALIASES[f]):
                 if w == alias:
                     s = 1.0 - rank * 0.005
                 elif alias not in GENERIC and f" {alias} " in f" {w} ":
@@ -191,7 +192,7 @@ def combine(rules, model):
 
 def suggest_values(spec, raw_values):
     """Match status-like words to allowed values. Unmatched words are left for a person."""
-    lookup = {a: v for v in spec["values"] for a in [v.replace("_", " "), *VALUE_ALIASES.get(v, [])]}
+    lookup = {a: v for v in spec["values"] for a in [v.replace("_", " "), *(spec.get("words") or VALUE_ALIASES).get(v, [])]}
     out = {}
     for raw in raw_values:
         key = clean.squash(raw).casefold()

@@ -1,6 +1,6 @@
 # Onboarding Data Desk
 
-When a hospital moves its equipment list into a new system, the spreadsheet has mistakes in it. An importer that guesses puts the wrong date or price in the new system, and nobody notices. This one stops at each unclear row and asks a person.
+When a hospital moves its equipment list into a new system, the spreadsheet has mistakes in it. An importer that guesses puts the wrong date or price in the new system, and nobody notices. This one stops at each unclear row and asks a person. It knows two kinds of business, hospitals and vehicle fleets, and it can send the clean records to Atlas CMMS.
 
 ![The Held rows page. Two rows share tag 000049, and a purchase cost is written as $48k. Each has a place for a decision, a value and a reason.](docs/held-rows.png)
 
@@ -18,7 +18,7 @@ cd onboarding-data-desk
 python -m desk try
 ```
 
-On a Mac or Linux, use `python3`. Your browser opens on the sample hospital, and everything you do is deleted when you stop the app with Ctrl+C. If Windows still has a file open, the app says which folder to delete. [FIVE_MINUTE_TEST.md](FIVE_MINUTE_TEST.md) has the customer's answers and what you should end up with.
+On a Mac or Linux, use `python3`. For a fleet of delivery vans instead, add `--pack fleet`. That one has no answer sheet yet. Your browser opens on the sample hospital, and everything you do is deleted when you stop the app with Ctrl+C. If Windows still has a file open, the app says which folder to delete. [FIVE_MINUTE_TEST.md](FIVE_MINUTE_TEST.md) has the customer's answers and what you should end up with.
 
 ## Use your own files
 
@@ -42,16 +42,26 @@ python3 -m venv .venv
 
 Open the link it prints. Then:
 
-1. Create a project and add the equipment and work order files (.csv, .tsv, .txt or .xlsx).
+1. Create a project, choose what the customer keeps track of, and add the files (.csv, .tsv, .txt or .xlsx).
 2. Check the suggested columns and approve them.
 3. Load, answer the questions about held rows, and load again.
 4. Read the go-live report. You can sign off once every check passes.
 
 Keep the link private, because it gives access to the app. Scripts and agents can prepare a load (`python -m desk --help`), but only the web page can approve, decide, undo and sign off.
 
-## Load into an API
+## Send to Atlas CMMS
 
-By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected. [A stand-in](standin/) fails the way real APIs do, so the hard parts can be tested:
+[Atlas CMMS](https://github.com/Grashjs/cmms) is maintenance software with a documented import. Once the go-live report is ready, **Send to Atlas CMMS** shows every record and the exact text of every request. Nothing is sent until a person ticks the box and approves. If the content, the address or the account changes, it needs a new approval. A run that was interrupted carries on without making records twice, and at the end every record is read back and compared. You can also save Excel files for Atlas's own import page.
+
+**Tested on the real product:** the made-up files of both packs went into Atlas CMMS 1.9.0 on a local copy, with a worker ended halfway. All 47 records read back as approved and none were made twice.
+
+**Not tested on it:** an API key, because Atlas only gives those out with a paid license, so the run signed in as a person. Also not its hosted service, its import page, more than 49 records in one request, or real customer data. The automated tests use a stub, not the product.
+
+[The Atlas page](docs/ATLAS.md) has the results, the source files the format comes from, and what Atlas can't hold.
+
+## Load into another API
+
+By default the "new system" is a local SQLite file. The app can also load into a vendor's API over HTTP. No real vendor is connected this way. [A stand-in](standin/) fails the way real APIs do, so the hard parts can be tested:
 
 - **An answer gets lost.** Every request is saved with its idempotency key before it is sent. After a timeout or a crash it goes out again with the same key, so nothing is created twice. Until its result is known, nothing can be finished or undone.
 - **The vendor is busy or broken.** The app waits as long as the vendor asks, even if that is hours. All workers keep to that time. If the vendor names none, it waits a little longer after each try. It gives up after a set number of tries.
@@ -74,12 +84,17 @@ By default the "new system" is a local SQLite file. The app can also load into a
 | Two rows with one tag that differ anywhere, even in a column that isn't moved | Holds both and names the columns |
 | Merged cells, hidden Excel rows with data, a second sheet with data, unsaved formulas, or a line break that splits a row | Refuses the file and says where to look |
 
+## Another kind of business
+
+A pack is one JSON file in [packs/](packs/). It names the fields, the column names and words customers use for them, the checks for each, and where each one goes in Atlas. [The fleet pack](packs/fleet.json) for vehicles and repair orders was added that way.
+
 ## Checks and limits
 
-`python -m unittest discover -s tests` runs the tests, with the Python from `.venv`. `python -m evals.chaos --small` runs a small version of the failure test. Both run on Linux and Windows for every change.
+`python -m unittest discover -s tests` runs the tests, with the Python from `.venv`. `python -m evals.chaos --small` runs a small version of the failure test. `python -m evals.atlas_run` takes both samples from messy files to the Atlas stub, and is also one of the tests. They run on Linux and Windows for every change.
 
 - The data, the customers and the vendor API are made up, by the same author as the rules. Passing says nothing about real customer data.
-- A real vendor would need its own adapter, and must offer idempotency keys, record versions and lookup by ID.
+- Any vendor other than Atlas would need its own adapter. For the same guarantees it must offer idempotency keys, record versions and lookup by ID.
+- The app never deletes anything in Atlas, and undo doesn't reach it.
 - Held rows are answered one at a time. For thousands, ask for a cleaner file.
 - It can miss plausible mistakes, such as a date typed a year off. It uses English and US dollars.
 - There are no user accounts. The link works until the server stops. Anyone with full access to the computer can bypass the review steps, and so can an agent running under your account.
