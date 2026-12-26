@@ -10,10 +10,11 @@ over looks for the records first. Atlas saves a request whole or not at all, so 
 are all there or none are. If none are, it waits an hour before it sends them again,
 because the first try could still arrive and Atlas would make them twice.
 
-A record counts as sent from here only if this account made it. Atlas can't be asked to
-refuse a repeat, so one gap stays: a computer that stops for over an hour between
+A record counts as sent from here only if this account made it, it is there as it was
+approved, and no other project in this data folder has sent that name since. Atlas can't be
+asked to refuse a repeat, so one gap stays: a computer that stops for over an hour between
 the last look at the clock and the sending. That worker sees afterwards that a second request
-went out, and the report says so until a new comparison finds everything right.
+went out, and the report says so until none of those records is there a second time.
 """
 import hashlib
 import html
@@ -37,9 +38,13 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, body TEXT NOT NULL, digest TEXT NOT NULL, version TEXT NOT NULL,
   made_by TEXT NOT NULL, at TEXT NOT NULL, approved TEXT, approved_by TEXT, approved_at REAL, result TEXT);
 CREATE TABLE IF NOT EXISTS delivery_steps(delivery_id INTEGER, step INTEGER, state TEXT NOT NULL, at REAL NOT NULL DEFAULT 0, PRIMARY KEY(delivery_id,step));
-CREATE TABLE IF NOT EXISTS sent_late(project_id INTEGER NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS repeats(project_id INTEGER, address TEXT, company TEXT, kind TEXT, name TEXT, until REAL NOT NULL, PRIMARY KEY(project_id,address,company,kind,name));
+CREATE TABLE IF NOT EXISTS claims(address TEXT, company TEXT, kind TEXT, name TEXT, project_id INTEGER NOT NULL, unanswered INTEGER NOT NULL, at REAL NOT NULL, turn INTEGER NOT NULL,
+  PRIMARY KEY(address,company,kind,name));
 CREATE TABLE IF NOT EXISTS delivered(project_id INTEGER, address TEXT, company TEXT, kind TEXT, key TEXT, atlas_id INTEGER, PRIMARY KEY(project_id,address,company,kind,key));
 """
+MEANWHILE = "something was prepared, approved or changed while this was being worked out; look at what is there now, or prepare again"
+LINKS = {"category": "category", "locationName": "location", "assetName": "asset"}  # an import that has nothing here leaves the old one in place
 
 
 def digest_of(body):
@@ -128,11 +133,15 @@ class Delivery:
                 if r.get("asset") in no_asset:
                     left.append({"kind": kind, "id": r["id"], "why": f"{r['asset']}, the record it belongs to, is left out"})
                 elif others:
-                    left.append({"kind": kind, "id": r["id"], "why": "Atlas already has a record with this " + ("barcode or name" if kind == "assets" else "title") + " that this project didn't create, so it is left alone"})
+                    left.append({"kind": kind, "id": r["id"], "why": "Atlas already has a record with this " + ("barcode or name" if kind == "assets" else "title") + " that isn't known to be from this project, so it is left alone"})
                     if kind == "assets":
                         no_asset.add(r["id"])
                 elif now is None:
                     make[kind].append(r)
+                elif stuck := [LINKS[f] for f in self._differing(kind, r, now, mine["assets"], used) if f in LINKS and not r["body"].get(f)]:
+                    left.append({"kind": kind, "id": r["id"], "why": f"its {' and '.join(stuck)} is empty in your files but not in Atlas, and an import can't empty it. Empty it there by hand, then prepare again"})
+                    if kind == "assets":
+                        no_asset.add(r["id"])
                 elif self._differing(kind, r, now, mine["assets"], used):
                     change[kind].append(r)
                     was[kind, r["id"]] = {"was_id": now["id"], "was": atlas.shown(kind, now)}
@@ -155,7 +164,7 @@ class Delivery:
 
         def go():
             if self._running(p) or self._standing(p) != before:
-                raise Refused("something was prepared, approved or changed while this was being worked out; look at what is there now, or prepare again")
+                raise Refused(MEANWHILE)
             row = self._last(p)
             if row is None or row["digest"] != digest_of(body) or row["result"]:
                 self.con.execute("INSERT INTO deliveries(project_id,body,digest,version,made_by,at) VALUES(?,?,?,?,?,?)",
@@ -183,13 +192,18 @@ class Delivery:
                     raise Refused(f"a request to {plan['address']} has no answer yet; set DESK_ATLAS_URL back to it and finish that first")
                 if any(plan["account"][k] != account[k] for k in ("company", "user")):
                     raise Refused(f"a request signed in as {plan['account']['user']} has no answer yet; use that key again and finish that first")
-                sides, ids = self._look(client, account, plan, n)
-                if set(sides.values()) == {"ours"}:
-                    self._landed(p, row, plan, n, ids)
+                sides, ids = self._look(p, client, account, plan, n)
+
+                def still(n=n, at=at):  # nobody carried on with it while Atlas was being asked
+                    if self._running(p) or self._last(p)["id"] != row["id"] or (n, "sent", at) not in self._steps(row):
+                        raise Refused(MEANWHILE)
+                if self._arrived(sides):
+                    self._landed(p, row, plan, n, ids, still)
                 elif time.time() < at + LATE:
                     raise Refused(f"an earlier request got no clear answer and could still arrive; prepare again after {_until(at + LATE)}")
-                else:
-                    self.con.execute("UPDATE delivery_steps SET state='waiting' WHERE delivery_id=? AND step=?", (row["id"], n))
+                else:  # if any of it is there, that part is ours, and the new plan shows what is missing
+                    part = "made" in sides.values()
+                    self._landed(p, row, plan, n, {k: i for k, i in ids.items() if part and sides[k] in ("made", "altered")}, still, "waiting")
 
     # ---- look at it -----------------------------------------------------------------
     def _last(self, p):
@@ -221,7 +235,7 @@ class Delivery:
         job = self.d._one("SELECT * FROM jobs WHERE project_id=? ORDER BY id DESC LIMIT 1", lane(p["id"]))
         state = ("sent" if row["result"] else "nothing to send" if not plan["requests"] else "waiting for approval" if not row["approved"]
                  else "stopped" if job and job["state"] == "failed" else "being sent")
-        late = [dict(r) for r in self.con.execute("SELECT kind,at FROM sent_late WHERE project_id=? ORDER BY at", (p["id"],))]
+        late = [dict(r) for r in self.con.execute("SELECT address,kind,name FROM repeats WHERE project_id=? ORDER BY address,kind,name", (p["id"],))]
         if late and state in ("sent", "nothing to send"):
             state = "check again"
         return {"digest": row["digest"], "state": state, "current": self.d._version(p) == row["version"], "plan": plan, "approved_by": row["approved_by"],
@@ -290,16 +304,21 @@ class Delivery:
         account = client.account()
         if account != plan["account"]:
             raise Stopped("the approval is for another account in Atlas than the one this key belongs to")
-        self.d._tx(lambda: [self._note(p, plan, "locations", name, i) for name, i in plan["location_ids"].items()])
+
+        def used():
+            jobs.check(self.con, job)
+            for name, i in plan["location_ids"].items():
+                self._note(p, plan, "locations", name, i)
+        self.d._tx(used)
         for n in range(len(plan["requests"])):
             self._step(job, p, row, plan, n, client, account)
-        began = time.time()
         result = self._read_back(p, plan, rows, client)
+        _, settled = self._extra_copies(p, account, client)
         before_finish()
 
         def write():
             self.con.execute("UPDATE deliveries SET result=? WHERE id=?", (json.dumps(result), row["id"]))
-            self.con.execute("DELETE FROM sent_late WHERE project_id=? AND at<=?", (p["id"], began))  # what it did is in this result
+            self._settled(settled)
             self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,?,'sent a delivery',?)",
                              (_now(), p["id"], f"person:{row['approved_by']}", f"{row['digest'][:16]}: {result['matched']} of {result['records']} records read back as approved"))
         jobs.finish(self.con, job, write)
@@ -309,12 +328,16 @@ class Delivery:
         state, at = next(((s, a) for k, s, a in self._steps(row) if k == n), ("waiting", 0))
         if state == "done":
             return
-        sides, ids = self._look(client, account, plan, n)
+        turn = self.d._one("SELECT COALESCE(MAX(turn),0) AS n FROM claims")["n"]
+        sides, ids = self._look(p, client, account, plan, n)
+
+        def still():
+            jobs.check(self.con, job)
         if state == "sent":
-            if set(sides.values()) == {"ours"}:
-                return self._landed(p, row, plan, n, ids)
-            if "ours" in sides.values():
-                raise Stopped("only part of one request is in Atlas, which it shouldn't do. Look at those records there before anything else is sent")
+            if self._arrived(sides):
+                return self._landed(p, row, plan, n, ids, still)
+            if "made" in sides.values():
+                raise self._partly(sides, at)
             if time.time() < at + LATE:
                 raise self._wait(at)
         if any(sides.values()):
@@ -326,6 +349,7 @@ class Delivery:
         def mark():
             jobs.check(self.con, job)
             self._allowed(p, row["id"])
+            self._claim(p, plan, request, turn)
             now = time.time()
             self.con.execute("INSERT INTO delivery_steps VALUES(?,?,'sent',?) ON CONFLICT DO UPDATE SET state='sent',at=excluded.at", (row["id"], n, now))
             return now
@@ -336,40 +360,78 @@ class Delivery:
         known, said = client.send(request["path"], request["text"], leaving)
         now = marked[0] if marked else None
         if known in ("unsent", "no"):  # so the note that it left isn't true, unless somebody else made a newer one
-            self.con.execute("UPDATE delivery_steps SET state=?,at=? WHERE delivery_id=? AND step=? AND at=?", (state, at, row["id"], n, now))
+            def undo():
+                if self.con.execute("UPDATE delivery_steps SET state=?,at=? WHERE delivery_id=? AND step=? AND at=?", (state, at, row["id"], n, now)).rowcount:
+                    self._answered(p, plan, request)
+            self.d._tx(undo)
         if known == "unsent":
             raise Unavailable("Atlas couldn't be reached in time, so nothing was sent")
         if known == "no":
             if "HTTP 429" in said:
                 raise Unavailable("Atlas says there were too many requests", time.time() + 60)
             raise Stopped(f"Atlas refused the {TITLES[request['kind']].lower()} ({said}). Nothing in that request was saved")
-        self._only_once(p, row, n, now, request["kind"])
+        self._only_once(p, row, plan, n, now, now if known == "yes" else time.time() + LATE)
         for look in range(LOOKS if known == "yes" else 3):
             if look:
                 client.sleep(PAUSE)
-            sides, ids = self._look(client, account, plan, n)
-            if set(sides.values()) == {"ours"}:
-                return self._landed(p, row, plan, n, ids)
-        taken = ", ".join(k for k, v in sides.items() if v == "theirs")[:200]
-        if known == "yes" and taken:
-            raise Stopped(f"Atlas accepted the {TITLES[request['kind']].lower()}, but {taken} leads to a record that isn't from here. Look at it there, then prepare again after {_until(now + LATE)}")
+            sides, ids = self._look(p, client, account, plan, n)
+            if self._arrived(sides, known == "yes"):
+                return self._landed(p, row, plan, n, ids, still)
+        names = {way: ", ".join(k for k, v in sides.items() if v == way)[:200] for way in ("theirs", "gone", "changed")}
+        odd = " and ".join(f"{names[way]} {what}" for way, what in (("theirs", "leads to a record that isn't from here"), ("gone", "is gone"), ("changed", "isn't as it was approved")) if names[way])
+        if known == "yes" and odd:
+            raise Stopped(f"Atlas accepted the {TITLES[request['kind']].lower()}, but {odd}. Look at it there, then prepare again after {_until(now + LATE)}")
+        if "made" in sides.values():
+            raise self._partly(sides, now)
         if known == "yes":
             raise Stopped(f"Atlas accepted the {TITLES[request['kind']].lower()} but they aren't there. When an import fails, Atlas {atlas.VERSION} says so only in its own server log, "
                           f"under {request['path'].split('=')[1]}. A copy without a license takes no more imports, not even corrections, once it has 10 locations, 50 assets or 30 open work orders. Fix the cause, then approve again after {_until(now + LATE)}")
         raise self._wait(now)
 
-    def _only_once(self, p, row, n, now, kind):
-        """After a request left: see whether another worker had already taken over and sent it, or a person had given up on it. Then it may be in Atlas twice."""
+    def _only_once(self, p, row, plan, n, now, until):
+        """After a request left: see whether another worker had already taken over and sent it, or a person had given up on it. Then it may be in Atlas twice, or be there twice by `until`."""
+        request = plan["requests"][n]
+        what = TITLES[request["kind"]].lower()
+
         def go():
             step = self.d._one("SELECT state,at FROM delivery_steps WHERE delivery_id=? AND step=?", row["id"], n)
             if step and step["at"] == now and step["state"] in ("sent", "done"):
                 return True
-            self.con.execute("INSERT INTO sent_late VALUES(?,?,?)", (p["id"], kind, time.time()))
+            for body in json.loads(request["text"]):
+                self.con.execute("INSERT INTO repeats VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET until=MAX(until,excluded.until)",
+                                 (p["id"], plan["address"], str(plan["account"]["company"]), request["kind"], body[atlas.KEY[request["kind"]]], until))
             self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,'agent:worker','sent a request again by mistake',?)",
-                             (_now(), p["id"], f"{row['digest'][:16]}: the {TITLES[kind].lower()} may be in Atlas twice"))
+                             (_now(), p["id"], f"{row['digest'][:16]}: the {what} may be in Atlas twice"))
             return False
         if not self.d._tx(go):
-            raise jobs.LostLease(f"it stopped for so long that somebody else had taken over, and then it still sent the {TITLES[kind].lower()}. They may be in Atlas twice")
+            raise jobs.LostLease(f"it stopped for so long that somebody else had taken over, and then it still sent the {what}. They may be in Atlas twice")
+
+    # ---- one name, one project ---------------------------------------------------------
+    @staticmethod
+    def _names(plan, request):
+        """What Atlas finds each record of a request by, as the first columns of `claims`."""
+        key = atlas.KEY[request["kind"]]
+        return [(plan["address"], str(plan["account"]["company"]), request["kind"], b[key].casefold() if request["kind"] == "locations" else b[key]) for b in json.loads(request["text"])]
+
+    def _holder(self, name):
+        return self.d._one("SELECT c.*,p.name AS project FROM claims c LEFT JOIN projects p ON p.id=c.project_id WHERE c.address=? AND c.company=? AND c.kind=? AND c.name=?", *name)
+
+    def _claim(self, p, plan, request, turn):
+        """Two projects can send to one company. Before a name leaves, make sure that no other project sent it after this one looked in Atlas, or is still waiting for an answer about it."""
+        now, new = time.time(), self.d._one("SELECT COALESCE(MAX(turn),0)+1 AS n FROM claims")["n"]
+        for name, body in zip(self._names(plan, request), json.loads(request["text"]), strict=True):
+            held, what = self._holder(name), body[atlas.KEY[request["kind"]]]
+            if held and held["project_id"] != p["id"]:
+                if held["unanswered"] and now < held["at"] + LATE:
+                    raise Stopped(f"another project here, {held['project']}, is sending {what} to the same company and has no answer yet. Finish that one, or wait until {_until(held['at'] + LATE)}. Then prepare this one again")
+                if held["turn"] > turn:
+                    raise Stopped(f"another project here, {held['project']}, has just sent {what} to the same company. Prepare this one again")
+            self.con.execute("INSERT INTO claims VALUES(?,?,?,?,?,1,?,?) ON CONFLICT DO UPDATE SET project_id=excluded.project_id,unanswered=1,at=excluded.at,turn=excluded.turn", (*name, p["id"], now, new))
+
+    def _answered(self, p, plan, request):
+        new = self.d._one("SELECT COALESCE(MAX(turn),0)+1 AS n FROM claims")["n"]
+        for name in self._names(plan, request):
+            self.con.execute("UPDATE claims SET unanswered=0,turn=? WHERE address=? AND company=? AND kind=? AND name=? AND project_id=?", (new, *name, p["id"]))
 
     def _same_links(self, p, account, request, client):
         """Atlas looks a location and an asset up by name. So each name must still lead to one record only, and to the one that was approved or made here."""
@@ -389,44 +451,67 @@ class Delivery:
     def _wait(at):
         return Unavailable(f"a request got no answer and its records aren't in Atlas. It could still arrive, so it isn't sent again before {_until(at + LATE)}", at + LATE)
 
-    def _look(self, client, account, plan, n):
-        """How Atlas shows each record of a request. Returns ({ID: side}, {ID: its number in Atlas}).
+    @staticmethod
+    def _partly(sides, at):
+        rest = ", ".join(k for k, v in sides.items() if v not in ("made", "right"))[:200]
+        return Stopped(f"only part of one request is in Atlas. Atlas saves a request whole, so somebody removed or changed the rest there ({rest}). Look at that, then prepare again after {_until(at + LATE)}")
 
-        The side is "" for the way it was before the request, and "ours" for the way it is after it. It's "theirs"
-        for a new record that isn't from here: another account made it, or the location was already there.
+    @staticmethod
+    def _arrived(sides, said_yes=False):
+        """Whether these records show that the request was saved. One new record exactly as approved is enough, because Atlas saves a request whole.
+
+        Atlas says yes even when it saved nothing. So a yes only helps with new records that are there from this account, but not as they were sent.
+        """
+        seen = set(sides.values())
+        return not seen & {"", "theirs", "gone"} and ("made" in seen or seen == {"right"} or said_yes and "changed" not in seen)
+
+    def _look(self, p, client, account, plan, n):
+        """How Atlas shows each record of a request. Returns ({ID: what it is}, {ID: its number in Atlas}).
+
+        It is "" for the way it was before the request. A new record is "made" if this account made it and it is as approved,
+        "altered" if this account made it and it isn't, and "theirs" if it isn't from here: another account made it, the location was
+        already there, or another project sent that name since. A replaced one is "right" if it is as approved, "changed" if it is different in
+        another way, and "gone" if it isn't there.
         """
         request = plan["requests"][n]
         kind, pairs, out, numbers = request["kind"], list(zip(json.loads(request["text"]), request["items"], strict=True)), {}, {}
-        key = atlas.KEY[kind]
+        key, assets, places = atlas.KEY[kind], self._mine(p, account, "assets"), self._mine(p, account, "locations")
         there = client.by_key(kind, [b[key] for b, i in pairs if "was" not in i])
         ids = [i["was_id"] for _, i in pairs if "was" in i]
         old = {r["id"]: r for r in client.find(kind, "id", ids)} if ids else {}
-        makers = {}
+        full = {r["id"]: r for hits in there.values() for r in hits}
         if kind == "locations":  # the short list doesn't say who made them
-            before = set(plan.get("locations_there", []))
-            makers = {r["id"]: r.get("createdBy") for r in client.find(kind, "id", sorted({r["id"] for hits in there.values() for r in hits} - before))}
-        for b, i in pairs:
-            if "was" not in i:
-                hits = there[b[key]]
-                ours = [r["id"] for r in hits if (makers.get(r["id"]) if kind == "locations" else r.get("createdBy")) == account["id"]]
-                out[i["id"]] = "ours" if ours else "theirs" if hits else ""
-                numbers.update({i["id"]: min(ours)} if ours else {})
-            else:  # a record that is gone isn't the way it was, either
-                now = old.get(i["was_id"])
-                out[i["id"]] = "ours" if now is None or atlas.touched(i["was"], atlas.shown(kind, now)) else ""
-                numbers[i["id"]] = i["was_id"]
+            full = {r["id"]: r for r in client.find(kind, "id", sorted(full.keys() - set(plan.get("locations_there", []))))}
+        for (b, i), name in zip(pairs, self._names(plan, request), strict=True):
+            def approved(got, r={"body": b, "asset": i["asset"]}):  # noqa: B006
+                return not self._differing(kind, r, got, assets, places)
+            if "was" in i:
+                now, numbers[i["id"]] = old.get(i["was_id"]), i["was_id"]
+                out[i["id"]] = "gone" if now is None else "" if not atlas.touched(i["was"], atlas.shown(kind, now)) else "right" if approved(now) else "changed"
+                continue
+            held = self._holder(name)
+            ours = [] if held and held["project_id"] != p["id"] else [full[r["id"]] for r in there[b[key]] if r["id"] in full and full[r["id"]].get("createdBy") == account["id"]]
+            exact = [r["id"] for r in ours if approved(r)]
+            out[i["id"]] = "made" if exact else "altered" if ours else "theirs" if there[b[key]] else ""
+            if ours:
+                numbers[i["id"]] = min(exact or [r["id"] for r in ours])
         return out, numbers
 
     def _note(self, p, plan, kind, key, number):
         self.con.execute("INSERT INTO delivered VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET atlas_id=excluded.atlas_id",
                          (p["id"], plan["address"], str(plan["account"]["company"]), kind, key, number))
 
-    def _landed(self, p, row, plan, n, numbers):
-        """Keep Atlas's numbers, so that a later correction changes these records and makes no new ones, and a link to them can be checked."""
+    def _landed(self, p, row, plan, n, numbers, still, state="done"):
+        """Keep Atlas's numbers, so that a later correction changes these records and makes no new ones, and a link to them can be checked.
+
+        `still` raises if it isn't this caller's turn any more, and then nothing is written.
+        """
         def go():
+            still()
             for key, number in numbers.items():
                 self._note(p, plan, plan["requests"][n]["kind"], key, number)
-            self.con.execute("UPDATE delivery_steps SET state='done' WHERE delivery_id=? AND step=?", (row["id"], n))
+            self.con.execute("UPDATE delivery_steps SET state=? WHERE delivery_id=? AND step=?", (state, row["id"], n))
+            self._answered(p, plan, plan["requests"][n])
         self.d._tx(go)
 
     # ---- read back --------------------------------------------------------------------
@@ -467,12 +552,37 @@ class Delivery:
         return {"records": seen, "matched": seen - len(bad), "differences": bad, "with_web_codes": coded, "at": _now()}
 
     def check(self, project):
-        """Work out again, from the customer's data, what Atlas should hold, and compare it with what it holds. Changes nothing."""
+        """Work out again, from the customer's data, what Atlas should hold, and compare it with what it holds. Changes nothing there.
+
+        Here it takes back a "Check again" warning about this address, once no extra copy is left.
+        """
         p = self.d.project(project)
         _, rows, left = self._clean(p)
-        account, began = self.client.account(), time.time()
+        account = self.client.account()
         r = self._compare(p, account, rows, self.client)
-        if not r["differences"]:
-            self.con.execute("DELETE FROM sent_late WHERE project_id=? AND at<=?", (p["id"], began))
+        extra, settled = self._extra_copies(p, account, self.client)
+        self.d._tx(lambda: self._settled(settled))
         stale = [{"kind": k, "id": x} for k in KINDS[1:] for x in sorted(self._mine(p, account, k).keys() - {y["id"] for y in rows[k]})]
-        return {"project": p["name"], "address": self.client.where, "account": account, "ok": not r["differences"] and not left and not stale, **r, "left_out": left, "no_longer_in_your_files": stale}
+        return {"project": p["name"], "address": self.client.where, "account": account, "ok": not r["differences"] and not left and not stale and not extra,
+                **r, "extra_copies": extra, "left_out": left, "no_longer_in_your_files": stale}
+
+    def _extra_copies(self, p, account, client):
+        """Look at every name that was sent again by mistake to this address. Returns (the records there that aren't the known one, the warnings that are settled).
+
+        It looks for the name that was sent then, because the known record may have another one by now.
+        """
+        began, extra, settled = time.time(), [], []
+        rows = self.con.execute("SELECT rowid,* FROM repeats WHERE project_id=? AND address=? AND company=? ORDER BY name", (p["id"], client.where, str(account["company"]))).fetchall()
+        for kind in KINDS:
+            some = [r for r in rows if r["kind"] == kind]
+            known, found = set(self._mine(p, account, kind).values()), client.by_key(kind, [r["name"] for r in some]) if some else {}
+            for r in some:
+                others = [x for x in found[r["name"]] if x["id"] not in known and x.get("createdBy", account["id"]) == account["id"]]
+                if others:
+                    extra.append({"kind": kind, "what": r["name"], "numbers": [x.get("customId") for x in others]})
+                elif r["until"] <= began:
+                    settled.append((r["rowid"], began))
+        return extra, settled
+
+    def _settled(self, warnings):
+        self.con.executemany("DELETE FROM repeats WHERE rowid=? AND until<=?", warnings)

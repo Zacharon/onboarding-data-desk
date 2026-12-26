@@ -669,7 +669,7 @@ class Sending(WithStub):
         self.asleep_for_an_hour((http.client.HTTPConnection, "request"))
         self.assertEqual(self.titles(), ["W1", "W1", "W2", "W2"])
         now = self.a.latest("H")
-        self.assertEqual((now["state"], [x["kind"] for x in now["sent_late"]]), ("check again", ["work-orders"]))
+        self.assertEqual((now["state"], [(x["kind"], x["name"]) for x in now["sent_late"]]), ("check again", [("work-orders", "W1"), ("work-orders", "W2")]))
         self.assertEqual([(x["id"], x["what"]) for x in self.a.check("H")["differences"]], [("W1", "twice"), ("W2", "twice")])
         self.assertEqual(self.a.latest("H")["state"], "check again", "it stays until the extra ones are gone")
         for i in sorted(self.stub.rows["work-orders"])[2:]:
@@ -726,6 +726,7 @@ class Sending(WithStub):
         for theirs in (True, False):
             with self.subTest(made_by_a_colleague=theirs):
                 self.stub.rows = {k: {} for k in self.stub.rows}
+                self.stub.who["companyId"] = 1 + theirs
                 name = f"H{theirs}"
                 self.stub.save("locations", [{"name": "Other"}], by=2 if theirs else self.stub.who["id"])
                 other = self.stub.all("locations")[0]["id"]
@@ -823,6 +824,244 @@ class Sending(WithStub):
         self.assertIn("another version", self.a.latest("H")["error"])
         self.assertEqual(self.send()["state"], "sent")
 
+    # ---- what a third review found ---------------------------------------------------
+    def mine(self, kind="work-orders", name="H"):
+        return self.a._mine(self.d.project(name), self.a.client.account(), kind)
+
+    def two_customers(self):
+        """Two projects for the same company in Atlas, whose work orders have the same numbers."""
+        self.loaded()
+        self.loaded([["X", "Lift", "", "", "Active"]], [["W1", "X", "2025-02-05", "", "Open"], ["W2", "X", "2025-02-06", "", "Open"]], "K")
+        for name in ("H", "K"):
+            self.a.prepare(BOT, name)
+            self.approve(name)
+
+    def job(self, name):
+        """The waiting delivery of one project, claimed."""
+        lane = delivery.lane(self.d.project(name)["id"])
+        others = [r["id"] for r in self.d.con.execute("SELECT id FROM jobs WHERE state='queued' AND project_id!=?", (lane,))]
+        for i in others:
+            self.d.con.execute("UPDATE jobs SET state='held back' WHERE id=?", (i,))
+        job = jobs.claim(self.d.con, "t")
+        for i in others:
+            self.d.con.execute("UPDATE jobs SET state='queued' WHERE id=?", (i,))
+        return job
+
+    def run_one(self, name):
+        job = self.job(name)
+        try:
+            self.d.run_job(job)
+        except Stopped as x:
+            jobs.stop(self.d.con, job, x)
+        except Unavailable as x:
+            jobs.fail(self.d.con, job, x, x.not_before)
+        return self.a.latest(name)
+
+    def test_two_projects_never_send_the_same_work_order_at_the_same_time(self):
+        self.two_customers()
+        real, once = Atlas.send, []
+
+        def other_first(client, path, *rest):
+            if "work-orders" in path and not once:
+                once.append(1)
+                self.assertEqual(self.run_one("K")["state"], "sent")
+            return real(client, path, *rest)
+        with mock.patch.object(Atlas, "send", other_first):
+            got = self.run_one("H")
+        self.assertEqual((got["state"], self.titles()), ("stopped", ["W1", "W2"]))
+        self.assertIn("another project here, K,", got["error"])
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual(([x["id"] for x in plan["left_out"]], plan["requests"]), (["W1", "W2"], []))
+
+    def test_a_request_without_an_answer_keeps_its_names_for_an_hour(self):
+        self.two_customers()
+        self.stub.next = [None, "drop_before_save"]
+        self.assertEqual(self.run_one("H")["state"], "being sent")
+        got = self.run_one("K")
+        self.assertEqual((got["state"], self.titles()), ("stopped", []))
+        self.assertIn("another project here, H,", got["error"])
+        self.later(delivery.LATE + 60)
+        self.assertEqual((self.run_one("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
+        self.assertEqual([x["id"] for x in self.a.prepare(BOT, "K")["plan"]["left_out"]], ["W1", "W2"])
+
+    def test_a_project_that_was_given_up_does_not_take_what_another_one_sent_since(self):
+        self.two_customers()
+        self.stub.next = [None, "drop_before_save"]
+        self.run_one("H")
+        self.run_one("K")
+        self.later(delivery.LATE + 60)
+        self.approve("K")
+        self.assertEqual((self.run_one("K")["state"], self.titles()), ("sent", ["W1", "W2"]))
+        self.assertEqual((self.run_one("H")["state"], self.mine()), ("stopped", {}))
+        self.assertEqual([x["id"] for x in self.a.prepare(BOT, "H")["plan"]["left_out"]], ["W1", "W2"])
+        self.assertEqual(self.titles(), ["W1", "W2"])
+
+    def test_a_project_may_take_over_names_whose_records_were_removed(self):
+        self.loaded(name="Trial run")
+        self.send("Trial run")
+        self.stub.rows = {k: {} for k in self.stub.rows}
+        self.loaded()
+        self.assertEqual((self.send()["state"], self.titles()), ("sent", ["W1", "W2"]))
+
+    def test_the_warning_is_about_one_address(self):
+        other = AtlasStub(FAKE)
+        threading.Thread(target=other.server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(other.server.server_close)
+        self.addCleanup(other.server.shutdown)
+        self.loaded()
+        with mock.patch.dict(os.environ, {"DESK_ATLAS_URL": other.url}):
+            self.assertEqual(self.send()["state"], "sent")
+        self.approved()
+        self.asleep_for_an_hour((http.client.HTTPConnection, "request"))
+        with mock.patch.dict(os.environ, {"DESK_ATLAS_URL": other.url}):
+            self.assertTrue(self.a.check("H")["ok"])
+        self.assertEqual(self.a.latest("H")["state"], "check again")
+
+    def test_the_warning_outlives_a_later_delivery_and_a_new_title(self):
+        self.full([["A", "Pump", "", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""], ["W2", "A", "Noise", "2025-01-06", "", "Open", ""]])
+        self.approved()
+        with mock.patch.object(self, "titles", lambda: ["W1", "W2"]):
+            self.asleep_for_an_hour((http.client.HTTPConnection, "request"))
+        self.assertEqual(self.titles(), ["W1: Leak"] * 2 + ["W2: Noise"] * 2)
+        self.d.approve(ANN, "H", "work_orders", self.d.edit(BOT, "H", "work_orders", {**FULL["work_orders"][1], "description": None})["digest"])
+        self.load()
+        got = self.send()
+        self.assertEqual((got["result"]["differences"], self.titles()), ([], ["W1", "W1: Leak", "W2", "W2: Noise"]))
+        self.assertEqual(got["state"], "check again", "the second copies are still there, under the old titles")
+        found = self.a.check("H")
+        self.assertEqual((found["ok"], [x["what"] for x in found["extra_copies"]]), (False, ["W1: Leak", "W2: Noise"]))
+        for i in [i for i, r in self.stub.rows["work-orders"].items() if ":" in r["title"]]:
+            del self.stub.rows["work-orders"][i]
+        self.assertTrue(self.a.check("H")["ok"])
+        self.assertEqual(self.a.latest("H")["state"], "sent")
+
+    def test_the_extra_copies_are_named_by_their_number_in_atlas(self):
+        self.loaded()
+        self.approved()
+        self.asleep_for_an_hour((http.client.HTTPConnection, "request"))
+        ours = set(self.mine().values())
+        extra = {r["title"]: r["customId"] for r in self.stub.all("work-orders") if r["id"] not in ours}
+        self.assertEqual({x["what"]: x["numbers"] for x in self.a.check("H")["extra_copies"]}, {k: [v] for k, v in extra.items()})
+
+    def test_a_repeat_that_may_still_be_on_its_way_is_not_checked_off_too_soon(self):
+        self.loaded()
+        self.approved()
+        self.stub.next = [None, None, "drop_before_save"]
+        self.asleep_for_an_hour((http.client.HTTPConnection, "request"))
+        self.assertEqual(self.a.check("H")["differences"], [])
+        self.assertEqual(self.a.latest("H")["state"], "check again")
+        self.later(delivery.LATE + 60)
+        self.a.check("H")
+        self.assertEqual(self.a.latest("H")["state"], "sent")
+
+    def test_a_worker_that_lost_its_turn_does_not_write_down_old_numbers(self):
+        self.loaded()
+        self.approved()
+        real, once, now = Delivery._landed, [], {}
+
+        def meanwhile(this, p, row, plan, n, *rest, **kw):
+            if plan["requests"][n]["kind"] == "work-orders" and not once:
+                once.append(1)
+                self.later(60)
+                with closing(Desk(self.d.folder)) as other:
+                    other.run_job(jobs.claim(other.con, "second"))
+                self.stub.rows["work-orders"].clear()
+                self.assertEqual(self.send()["state"], "sent")
+                now.update(self.mine())
+            return real(this, p, row, plan, n, *rest, **kw)
+        with mock.patch.object(Delivery, "_landed", meanwhile), self.assertRaises(jobs.LostLease):
+            self.d.run_job(jobs.claim(self.d.con, "first", lease=3))
+        self.assertEqual(set(now.values()), set(self.stub.rows["work-orders"]))
+        self.assertEqual(self.mine(), now)
+
+    def test_somebody_elses_edit_does_not_count_as_a_correction_that_arrived(self):
+        self.loaded()
+        self.send()
+        self.correct_orders()
+        self.approved()
+        self.stub.next = ["drop_before_save"]
+        self.work()
+        order = next(r for r in self.stub.rows["work-orders"].values() if r["title"] == "W1")
+        order.update(priority="HIGH", updatedAt="2026-12-01T00:00:00Z")
+        self.later(delivery.LATE + 60)
+        self.work()
+        got = self.a.latest("H")
+        self.assertEqual((got["state"], got["requests_done"]), ("stopped", 0))
+        self.assertIn("Atlas changed after this was prepared (W1)", got["error"])
+        got = self.a.prepare(BOT, "H")
+        self.assertEqual(got["plan"]["requests"][0]["items"][0]["was"]["priority"], "HIGH", "the person sees what would be replaced")
+        self.approve()
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.a.latest("H")["result"]["differences"], self.titles()), ("sent", [], ["W1", "W2"]))
+
+    def test_a_correction_that_arrived_without_an_answer_is_not_sent_again(self):
+        self.loaded()
+        self.send()
+        self.correct_orders()
+        self.approved()
+        self.stub.next, n = ["drop_after_save"], len(self.stub.seen)
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], len(self.stub.seen)), ("sent", n + 1))
+
+    def test_a_new_record_that_was_edited_at_once_still_counts_as_ours(self):
+        """Atlas saves a request whole. So the other one, which is exactly as approved, shows that both arrived."""
+        self.loaded()
+        self.approved()
+        self.stub.next = [None, "drop_after_save"]
+
+        def edit():
+            next(r for r in self.stub.rows["work-orders"].values() if r["title"] == "W1").update(priority="HIGH")
+        with self.swap_after("work-orders", edit):
+            self.work()
+        got = self.a.latest("H")
+        self.assertEqual((got["state"], [(x["id"], x["fields"]) for x in got["result"]["differences"]]), ("sent", [("W1", ["priority"])]))
+        self.assertEqual(set(self.mine()), {"W1", "W2"})
+
+    def test_when_half_of_a_request_is_gone_the_rest_is_still_known(self):
+        self.loaded()
+        self.approved()
+        self.stub.next = [None, "drop_after_save"]
+
+        def remove():
+            del self.stub.rows["work-orders"][next(i for i, r in self.stub.rows["work-orders"].items() if r["title"] == "W1")]
+        with self.swap_after("work-orders", remove):
+            self.work()
+        self.assertEqual(self.a.latest("H")["state"], "stopped")
+        self.assertIn("only part of one request", self.a.latest("H")["error"])
+        with self.assertRaisesRegex(Refused, "could still arrive"):
+            self.a.prepare(BOT, "H")
+        self.later(delivery.LATE + 60)
+        plan = self.a.prepare(BOT, "H")["plan"]
+        self.assertEqual((plan["left_out"], [i["id"] for r in plan["requests"] for i in r["items"]], set(self.mine())), ([], ["W1"], {"W2"}))
+        self.approve()
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.titles()), ("sent", ["W1", "W2"]))
+
+    def test_a_link_that_atlas_cannot_empty_is_shown_before_the_approval(self):
+        """An import with nothing in the field leaves the old category, location or asset as it was."""
+        self.full([["A", "Pump", "North", "", "", "Active"], ["B", "Fan", "North", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""], ["W2", "B", "Noise", "2025-01-06", "", "Open", ""]])
+        self.assertEqual(self.send()["state"], "sent")
+        self.choose("equipment", site=None)
+        got = self.a.prepare(BOT, "H")
+        self.assertEqual((got["state"], self.sent(got)), ("nothing to send", []))
+        self.assertEqual([(x["kind"], x["id"]) for x in got["plan"]["left_out"]], [("assets", "A"), ("assets", "B"), ("work-orders", "W1"), ("work-orders", "W2")])
+        self.assertIn("its location is empty in your files", got["plan"]["left_out"][0]["why"])
+        for r in self.stub.rows["assets"].values():
+            r["location"] = None
+        got = self.a.prepare(BOT, "H")
+        self.assertEqual((got["plan"]["left_out"], self.sent(got)), ([], []))
+        self.assertTrue(self.a.check("H")["ok"])
+
+    def test_after_the_last_try_it_says_that_it_stopped(self):
+        self.loaded()
+        self.approved()
+        self.stub.next = [None, "drop_before_save"]
+        self.d.con.execute("UPDATE jobs SET attempts=4 WHERE state='queued'")
+        self.work()
+        got = self.a.latest("H")
+        self.assertEqual(got["state"], "stopped")
+        self.assertRegex(got["error"], "isn't sent again before .* UTC. That was the last of 5 tries, so it doesn't go on by itself")
+
 
 class Address(unittest.TestCase):
     def test_a_key_never_crosses_the_network_in_the_open(self):
@@ -891,9 +1130,11 @@ class Page(WithStub):
         self.loaded()
         self.send()
         project = self.d.project("H")["id"]
-        self.d.con.execute("INSERT INTO sent_late VALUES(?,'work-orders',?)", (project, time.time()))
+        self.d.con.execute("INSERT INTO repeats VALUES(?,?,'1','work-orders','W1',?)", (project, self.stub.url, time.time()))
         page = self.see()
         self.assertIn("may be in Atlas twice", page)
+        self.assertIn("work orders <code>W1</code>", page)
+        self.assertIn(self.stub.url, page)
         self.assertIn("atlas check", page)
         self.assertIn("5 of 5 records were in Atlas as approved", page)
         self.assertNotIn("Approve and send", page)

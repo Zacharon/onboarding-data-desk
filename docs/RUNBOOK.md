@@ -60,7 +60,7 @@ To see failures, save `{"rate_limit": 0.1, "timeout_after_commit": 0.05, "error_
 4. Tick the box and press **Approve and send**. `serve` starts a worker. The approval lasts a day and covers only what is on the page.
 5. Read the result. It compares every record of the project, also the ones that were already right, and names each one that differs from what was approved.
 
-To compare again later, run `python -m desk atlas check "Project name"`. It changes nothing, and exits with 1 if something differs.
+To compare again later, run `python -m desk atlas check "Project name"`. It changes nothing in Atlas, and exits with 1 if something differs. If the page says "Check again" about that address, this command also takes the message away once no extra copy is left.
 
 Without a key, open **Import by hand instead** on the same page, or run `python -m desk atlas files "Project name"`. Import the files in the order of their numbers, each one once.
 
@@ -69,18 +69,22 @@ Without a key, open **Import by hand instead** on the same page, or run `python 
 | "Atlas refused the key" | Wrong or expired key, no license, or an account without enough rights | Fix that in Atlas, then approve again |
 | "accepted the assets but they aren't there" | Atlas said yes and saved nothing. Most often a free limit was reached | Search Atlas's server log for the number in the message. Fix the cause, then approve again |
 | "leads to a record that isn't from here" | While this was being sent, someone gave that name to another record in Atlas | Look at both records there. Then **Prepare again** after the time in the message |
-| "It could still arrive, so it isn't sent again before" | A request got no answer and its records aren't there yet | Leave `serve` running. It looks again at that time and goes on by itself |
+| "It could still arrive, so it isn't sent again before" | A request got no answer and its records aren't there yet | Leave `serve` running. It looks again at that time and goes on by itself. If the message ends with "the last of 5 tries", it has stopped: approve again after that time |
 | "doesn't lead to the location in Atlas that it did" | Someone renamed, added or removed a location with that name | Look at the locations in Atlas, then **Prepare again** |
 | "while this was being worked out" | Somebody else prepared or approved a delivery at the same time | Look at what is there now. Nothing was lost |
-| "couldn't be reached, so nothing was sent" | No connection | It tries again by itself, up to five times |
+| "couldn't be reached in time, so nothing was sent" | No connection | It tries again by itself, up to five times. After the last one, approve again |
 | "Atlas changed after this was prepared" | Someone added or changed one of these records in Atlas | **Prepare again**, and read it again |
 | "doesn't lead to the asset" | Someone renamed an asset, or added one with the same name | Look at the assets with that name in Atlas, then **Prepare again** |
-| "Check again" | The computer stopped for over an hour just as a request was leaving, so that request may have been sent twice | Run `python -m desk atlas check "Project name"`. Take the extra records out in Atlas and run it again |
+| "Check again" | The computer stopped for over an hour just as a request was leaving, so that request may have been sent twice | Run `python -m desk atlas check "Project name"` with the address the page names. Under `extra_copies` it lists each record too many, by its number in Atlas. Take those out there and run it again. If a request had no answer, the message can stay for an hour, because it could still arrive |
 | "prepared by another version of the app" | The app was updated in between | **Prepare again**, read it and approve |
 | "the data changed after this was approved" | An answer, a column or a load changed here | Load again if the page asks for it, then **Prepare again** |
 | "the approval is more than a day old" | It ran out before everything was sent | Read it and approve again. What was sent isn't repeated |
 | "Different" in the result | Atlas holds something else than what was approved | Look at that record in Atlas. To put it back, **Prepare again** and approve |
-| "only part of one request is in Atlas" | This shouldn't happen, because Atlas saves a request whole | Compare those records by hand before you send anything else |
+| "isn't as it was approved" | Someone changed a record in Atlas while its correction was being sent, or the correction wasn't saved | Look at that record in Atlas. Then **Prepare again** after the time in the message |
+| "only part of one request is in Atlas" | Atlas saves a request whole, so someone removed or changed the rest before the app could look | Look at the records it names. Then **Prepare again** after the time in the message. What is there still counts as sent from here, and the page shows what would be created again |
+| "another project here" | Two projects in this data folder send a record with the same name to the same company | Finish the one it names. Then **Prepare again**. A record the other project made is left alone |
+| "an import can't empty it" | Your files have no category, location or asset for a record that has one in Atlas | Empty that field in Atlas by hand, then **Prepare again** |
+| "isn't known to be from this project" | Atlas already has a record with that barcode, name or title | If it shouldn't be there, remove it in Atlas and **Prepare again**. If it should, leave it |
 
 ## Watch
 

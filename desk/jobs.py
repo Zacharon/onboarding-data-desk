@@ -93,13 +93,15 @@ def finish(con, job, write=None, done=True):
 
 
 def fail(con, job, error, not_before=0):
-    """Retry later with growing, randomised waits; stop after MAX_ATTEMPTS."""
+    """Retry later with growing, randomised waits; stop after MAX_ATTEMPTS. Returns what is written down about it."""
     last = job["attempts"] >= MAX_ATTEMPTS
+    said = str(error)[:400] + (f". That was the last of {MAX_ATTEMPTS} tries, so it doesn't go on by itself" if last else "")
     wait = min(60, 2 ** job["attempts"]) * random.uniform(0.5, 1.0)
     con.execute("UPDATE jobs SET state=?,run_after=?,error=? WHERE id=? AND token=? AND state='running'",
-                ("failed" if last else "queued", max(time.time() + wait, not_before), str(error)[:500], job["id"], job["token"]))
+                ("failed" if last else "queued", max(time.time() + wait, not_before), said, job["id"], job["token"]))
     if not_before:  # the vendor asked everyone to wait, so the project's other steps wait too
         con.execute("UPDATE jobs SET run_after=MAX(run_after,?) WHERE project_id=? AND state='queued'", (not_before, job["project_id"]))
+    return said
 
 
 def stop(con, job, error):

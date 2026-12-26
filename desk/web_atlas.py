@@ -55,9 +55,11 @@ def page(ui, d, p, base, flash):
     busy, total = state == "being sent", sum(len(r["items"]) for r in plan["requests"])
     done, status = now["result"] is not None, ""
     if now["sent_late"]:
-        what = " and ".join(TITLES[k].lower() for k in KINDS if any(x["kind"] == k for x in now["sent_late"]))
-        status = (f"<section><h2>Check again</h2><p class='note err'>{ui.tag('bad', 'Look')} Some {what} may be in Atlas twice. This computer stopped for more than an hour just as they were leaving, and sent them after they had already been sent.</p>"
-                  f"<p>Run <code>python -m desk atlas check \"{e(p['name'])}\"</code>. It names every record that is there more than once. Take the extra ones out in Atlas and run it again. This message goes away when everything matches.</p></section>")
+        where = sorted({x["address"] for x in now["sent_late"]})
+        names = [f"{TITLES[x['kind']].lower()} <code>{e(x['name'])}</code>" for x in now["sent_late"]]
+        some = ", ".join(names[:10]) + (f" and {len(names) - 10:,} more" if len(names) > 10 else "")
+        status = (f"<section><h2>Check again</h2><p class='note err'>{ui.tag('bad', 'Look')} These may be in Atlas twice, at <code>{e(' and '.join(where))}</code>: {some}. This computer stopped for more than an hour just as they were leaving, and sent them after they had already been sent.</p>"
+                  f"<p>Run <code>python -m desk atlas check \"{e(p['name'])}\"</code> with that address. Under <code>extra_copies</code> it names every record too many, with its number in Atlas. Take those out there and run it again. This message goes away when none are left.</p></section>")
     if busy:
         wait = f"<p>Waiting until {datetime.fromtimestamp(now['retry_at'], UTC):%Y-%m-%d %H:%M} UTC: {e(ui.say((now['error'] or '').split(': ', 1)[-1]))}.</p>" if now["retry_at"] > time.time() + 5 else ""
         status += f"<section><h2>Sending</h2><p role=status>{now['requests_done']} of {len(plan['requests'])} requests done. This page updates by itself.</p>{wait}</section>"

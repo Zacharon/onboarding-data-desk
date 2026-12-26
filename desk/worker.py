@@ -63,8 +63,8 @@ def work(folder, name="worker", lease=30.0, keep_running=False, pause=0.0):
                 except jobs.LostLease as lost:
                     print(f"{name}: let go of job {job['id']}: {lost}", flush=True)
             except Exception as e:
-                jobs.fail(desk.con, job, f"{type(e).__name__}: {e}", getattr(e, "not_before", 0))
-                print(f"{name}: job {job['id']} failed: {type(e).__name__}: {e}", flush=True)
+                said = jobs.fail(desk.con, job, f"{type(e).__name__}: {e}", getattr(e, "not_before", 0))
+                print(f"{name}: job {job['id']} failed: {said}", flush=True)
     finally:
         desk.close()
 
