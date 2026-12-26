@@ -59,6 +59,12 @@ def patiently(what, *args):
             time.sleep(max(1.0, min(90.0, x.not_before - time.time())))
 
 
+def name_of(client):
+    """What the address leads to. The stub says so itself, so its results can't be taken for the product's."""
+    stub = client._read("/auth/me").get("stub")
+    return f"the stub in {stub}, at {client.where}" if stub else f"a copy of Atlas CMMS at {client.where}"
+
+
 def total(client, kind):
     return len(client._read("/locations/mini")) if kind == "locations" else client._read(f"/{kind}/search", {"filterFields": [], "pageNum": 0, "pageSize": 1})["totalElements"]
 
@@ -223,14 +229,14 @@ def main():
         sys.exit("This run makes and changes records, so it only accepts a copy on this computer.")
     os.environ.pop("DESK_TARGET_URL", None)
     if x.url:
-        os.environ["DESK_ATLAS_URL"], note = x.url, f"a copy of Atlas CMMS at {x.url}"
+        os.environ["DESK_ATLAS_URL"] = x.url
     else:
         stub = AtlasStub(secrets.token_urlsafe(), hang=0.5)
         threading.Thread(target=stub.server.serve_forever, daemon=True).start()
         os.environ.update(DESK_ATLAS_URL=stub.url, DESK_ATLAS_KEY=stub.key, DESK_ATLAS_SESSION="")
-        note = "the stub in standin/atlas.py, NOT the product"
-    print(f"Target: {note}", flush=True)
     client, out, start = from_settings(), [], time.time()
+    note = name_of(client)
+    print(f"Target: {note}", flush=True)
     if any(totals(client).values()):
         sys.exit(f"That company already has records {totals(client)}. Use an empty one.")
     for pack in CUSTOMER:

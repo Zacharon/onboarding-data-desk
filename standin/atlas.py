@@ -5,7 +5,7 @@ a running copy. Passing against it shows that this app agrees with that reading,
 that it works with the product. docs/ATLAS.md says what was tried on the real one.
 
   POST /import/{locations|assets|work-orders}?uuid=   save rows, all or none; the answer is the same either way
-  POST /{assets|work-orders}/search                   records whose field is one of these values
+  POST /{locations|assets|work-orders}/search         records whose field is one of these values
   GET  /locations/mini                                every location
   GET  /auth/me                                       whose key this is
 
@@ -34,7 +34,8 @@ ASSET_STATUS = {"operational": "OPERATIONAL", "down": "DOWN", "modernization": "
                 "inspection scheduled": "INSPECTION_SCHEDULED", "commissioning": "COMMISSIONING", "emergency shutdown": "EMERGENCY_SHUTDOWN"}
 STATUS = {"open": "OPEN", "in progress": "IN_PROGRESS", "in_progress": "IN_PROGRESS", "on hold": "ON_HOLD", "on_hold": "ON_HOLD", "complete": "COMPLETE"}
 PRIORITY = {"none": "NONE", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
-WHO = {"id": 1, "email": "stub@not-atlas.example", "companyId": 1}
+WHO = {"id": 1, "email": "stub@not-atlas.example", "companyId": 1, "stub": "standin/atlas.py, NOT the product"}
+SOMEBODY = 2  # the number of a colleague, who works in the same company with another account
 
 
 def cleaned(text):
@@ -99,7 +100,7 @@ class AtlasStub:
                     return reply(200, [{k: r[k] for k in ("id", "name", "address", "customId", "parentId")} for r in self.all("locations")])
                 return reply(404, {"success": False, "message": "Resource not found"})
             kind, _, what = path.partition("/")
-            if what == "search" and kind in ("assets", "work-orders"):
+            if what == "search" and kind in NUMBER:
                 return reply(200, self.search(kind, json.loads(body)))
             if kind != "import" or what not in NUMBER:
                 return reply(404, {"success": False, "message": "Resource not found"})
@@ -117,12 +118,12 @@ class AtlasStub:
                 return hang_up()
             if fault == "late_save":  # the caller gives up first, then the rows arrive
                 time.sleep(self.hang)
-                self.save(what, rows)
+                self.save(what, rows, by=self.who["id"])
                 return hang_up()
             if fault == "saved_later":
-                threading.Timer(self.hang, self.save, (what, rows)).start()
+                threading.Timer(self.hang, self.save, (what, rows, None, self.who["id"])).start()
             elif fault != "accepted_not_saved":
-                self.save(what, rows, fault)
+                self.save(what, rows, fault, self.who["id"])
             if fault == "error_after_save":
                 return reply(500, {"success": False, "message": "Something broke"})
             if fault in ("drop_after_save", "timeout_after_save"):
@@ -151,8 +152,8 @@ class AtlasStub:
         return {"content": rows[n * size:(n + 1) * size], "totalElements": len(rows), "totalPages": -(-len(rows) // size), "number": n, "size": size}
 
     # ---- an import -----------------------------------------------------------------
-    def save(self, kind, rows, fault=None):
-        """Save every row or none. Like the product, a failure is only noted here and never told to the caller."""
+    def save(self, kind, rows, fault=None, by=SOMEBODY):
+        """Save every row or none. Like the product, a failure is only noted here and never told to the caller. `by` is whose account it is."""
         with self.lock:
             before = copy.deepcopy((self.rows, self.numbers, self.last_id, self.categories))
             try:
@@ -160,7 +161,7 @@ class AtlasStub:
                 if kind == "assets" and len(set(codes)) != len(codes):
                     raise ValueError("Duplicate barcode found")
                 for r in rows:
-                    self.one(kind, r)
+                    self.one(kind, r, by)
                 if fault == "changes_text":
                     last = self.rows[kind][self.last_id]
                     last["name" if kind != "work-orders" else "description"] += "!"
@@ -179,12 +180,12 @@ class AtlasStub:
         name = cleaned(name)
         return self.categories.setdefault((kind, name.casefold()), {"id": len(self.categories) + 1, "name": name}) if name else None
 
-    def one(self, kind, row):
+    def one(self, kind, row, by):
         old = self.rows[kind].get(row.get("id"))
         self.last_id += old is None
         self.numbers[kind] += 1
-        r = old or {"id": self.last_id, "createdAt": now(), "location": None, "category": None}
-        r.update(customId=f"{NUMBER[kind]}{self.numbers[kind]:06d}", updatedAt=now())
+        r = old or {"id": self.last_id, "createdAt": now(), "createdBy": by, "location": None, "category": None}
+        r.update(customId=f"{NUMBER[kind]}{self.numbers[kind]:06d}", updatedAt=now(), updatedBy=by)
         for text in ("name", "title", "area", "model", "manufacturer", "serialNumber", "barCode"):
             if len(cleaned(row.get(text) or "")) > 255:
                 raise ValueError("value too long for type character varying(255)")

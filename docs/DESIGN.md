@@ -55,13 +55,19 @@ Atlas has no idempotency keys and no record versions, and it answers "success" e
 
 **A person approves the exact text.** Preparing stores the whole content: every request as the text that will go out, the address, the account, and what is left out. The approval is the SHA-256 of all that. Just before each request the sender checks that the stored text still has that hash, that the approval is less than a day old, and that nothing changed in the project. It sends the stored text and makes nothing new. The command line and scripts have no way to approve.
 
-**An interrupted run doesn't make records twice.** Each request is marked as sent when the connection is open and only the sending is left. A worker that was asleep finds out there that somebody else took over. Whoever carries on looks for its records first. Atlas saves a request whole or not at all, so all of them are there or none are. If none are, the first try could still arrive, so it waits an hour before it sends the request again.
+**An interrupted run looks before it sends again.** Each request is marked as sent when the connection is open and only the sending is left. A worker that was asleep finds out there that somebody else took over. Whoever carries on looks for its records first. Atlas saves a request whole or not at all, so all of them are there or none are. If none are, the first try could still arrive, so it waits an hour before it sends the request again.
+
+**It only takes records for its own if its account made them.** Atlas says who created each record. A record with the right title that somebody else made is left alone, and the delivery stops. A new location also has to be one that wasn't there when the plan was made.
+
+**A name has to lead to the record that was approved.** Atlas links by name, so the app keeps the number of every location and asset it uses or makes. Before each request it looks again whether the names still lead to those numbers.
 
 **It doesn't overwrite what someone did meanwhile.** For each record that would be replaced, the plan keeps what Atlas held. If that is different just before the request, it stops.
 
 Where it doesn't hold:
 
-- **A request arrives more than an hour late.** Then work orders and locations are there twice, and the readback says so. Assets aren't, because Atlas refuses a second one with the same barcode.
+- **A request arrives more than an hour late.** Then work orders and locations are there twice. Assets aren't, because Atlas refuses a second one with the same barcode. If the readback was already done, only `python -m desk atlas check` shows it.
+- **The computer sleeps for more than an hour between the last look at the clock and the sending,** and the connection survives that. The worker notices afterwards that a second request went out. The page then says "Check again" until a comparison finds everything right. If that worker's process ends before it can write this down, only `python -m desk atlas check` shows it.
+- **Somebody makes the same records by hand with the same account,** while a lost request is being waited for. They count as the ones that were sent, because nothing in Atlas tells them apart.
 - **Someone changes a record in the moment between the last look and the request.** The import overwrites it. Atlas offers no way to prevent that.
 - **Someone adds a record with the same name or title in that moment.** The readback shows it as there twice.
 - **The data folder is lost.** It holds Atlas's own IDs for the records. Without it, they count as somebody else's and are left alone.

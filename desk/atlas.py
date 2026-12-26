@@ -282,7 +282,9 @@ class Atlas:
         me = self._read("/auth/me")
         if not isinstance(me, dict) or not me.get("companyId"):
             raise Stopped("Atlas doesn't say which company this key belongs to")
-        return {"company": me["companyId"], "user": me.get("email")}
+        if not me.get("id"):
+            raise Stopped("Atlas doesn't say which account this key belongs to, so its records couldn't be told from somebody else's")
+        return {"company": me["companyId"], "user": me.get("email"), "id": me["id"]}
 
     def places(self):
         """Every location there is, as {name in lower case: [records]}."""
@@ -292,7 +294,7 @@ class Atlas:
         return out
 
     def find(self, kind, field, values):
-        """Every asset or work order whose field is one of these."""
+        """Every record whose field is one of these."""
         out = []
         for i in range(0, len(values), BATCH):
             page = 0
@@ -327,17 +329,20 @@ class Atlas:
     def send(self, path, text, ready=lambda: None):
         """Send one import, once. Returns (what is known, Atlas's words): "yes" it was accepted, "no" nothing was done, "unsent" it never left, or "unknown".
 
-        `ready` runs when only the sending itself is left to do. If it raises, nothing is sent.
+        `ready` runs when only the sending itself is left to do. If it raises, nothing is sent. It may return
+        the time after which it's too late to send, for a computer that goes to sleep right there.
         """
         left = []
 
         def leave():
-            ready()
+            until = ready()
+            if until and time.time() > until:
+                raise OSError("too late")
             left.append(True)
         try:
             status, answer, _ = self._once(path, text, leave)
         except (OSError, http.client.HTTPException):
-            return ("unknown", "no answer") if left else ("unsent", "no connection")
+            return ("unknown", "no answer") if left else ("unsent", "no connection, or too late")
         said = f"HTTP {status}: {self._say(answer)}"
         if status == 200 and isinstance(answer, dict) and answer.get("success") is True:
             return "yes", said

@@ -51,7 +51,7 @@ Keep the link private, because it gives access to the app. Scripts and agents ca
 
 ## Send to Atlas CMMS
 
-[Atlas CMMS](https://github.com/Grashjs/cmms) is maintenance software with a documented import. Once the go-live report is ready, **Send to Atlas CMMS** shows every record and the exact text of every request. Nothing is sent until a person ticks the box and approves. If the content, the address or the account changes, it needs a new approval. A run that was interrupted carries on without making records twice, and at the end every record is read back and compared. You can also save Excel files for Atlas's own import page.
+[Atlas CMMS](https://github.com/Grashjs/cmms) is maintenance software with a documented import. Once the go-live report is ready, **Send to Atlas CMMS** shows every record and the exact text of every request. Nothing is sent until a person ticks the box and approves. If the content, the address or the account changes, it needs a new approval. A run that was interrupted looks at what already arrived before it carries on. At the end every record is read back and compared, also the ones that were already right. Atlas can't refuse a repeated request, so a second copy can't be ruled out completely. [The Atlas page](docs/ATLAS.md#what-the-app-doesnt-do) says when that can happen and how you would see it. You can also save Excel files for Atlas's own import page.
 
 **Tested on the real product:** the made-up files of both packs went into Atlas CMMS 1.9.0 on a local copy, with a worker ended halfway. All 47 records read back as approved and none were made twice.
 
