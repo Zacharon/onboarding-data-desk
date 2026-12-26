@@ -41,6 +41,8 @@ A third review found seven more, most of them about rare timing. They were fixed
 - **A field that Atlas can't empty.** An import without a location left the old one in place. When the site was then taken out of the customer's file, the app sent nothing and said why before anybody approved.
 - **Somebody else's edit during a lost correction.** A correction was lost on the way, and the work order got another priority in the copy's database. An hour later, by a clock moved forward, the app stopped instead of counting the correction as done. After a new approval the record was as approved.
 
+A fourth review found six more. They were fixed, and the whole run was done again on a new copy, with the result in the table. A fifth found a wrong turn when somebody had changed only the capitals of an asset's name. The cases from these two reviews were tested only against the stub.
+
 A script answered the held rows and approved, playing the person. It used the same functions as the web page. The page itself was only tested against the stub.
 
 ## What was not tried

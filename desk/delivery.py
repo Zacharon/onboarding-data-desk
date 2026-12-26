@@ -38,7 +38,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, body TEXT NOT NULL, digest TEXT NOT NULL, version TEXT NOT NULL,
   made_by TEXT NOT NULL, at TEXT NOT NULL, approved TEXT, approved_by TEXT, approved_at REAL, result TEXT);
 CREATE TABLE IF NOT EXISTS delivery_steps(delivery_id INTEGER, step INTEGER, state TEXT NOT NULL, at REAL NOT NULL DEFAULT 0, PRIMARY KEY(delivery_id,step));
-CREATE TABLE IF NOT EXISTS repeats(project_id INTEGER, address TEXT, company TEXT, kind TEXT, name TEXT, key TEXT NOT NULL, maker INTEGER NOT NULL, until REAL NOT NULL,
+CREATE TABLE IF NOT EXISTS maybe_twice(project_id INTEGER, address TEXT, company TEXT, kind TEXT, name TEXT, key TEXT NOT NULL, maker INTEGER NOT NULL, until REAL NOT NULL,
   PRIMARY KEY(project_id,address,company,kind,name));
 CREATE TABLE IF NOT EXISTS claims(address TEXT, company TEXT, kind TEXT, name TEXT, project_id INTEGER NOT NULL, unanswered INTEGER NOT NULL, at REAL NOT NULL, turn INTEGER NOT NULL,
   PRIMARY KEY(address,company,kind,name));
@@ -130,7 +130,9 @@ class Delivery:
             found = client.by_key(kind, [r["body"][key] for r in rows[kind]])
             named = client.by_key(kind, [r["body"]["name"] for r in rows[kind]], "name") if kind == "assets" else {}  # a work order would find the wrong one of two
             for r in rows[kind]:
-                now, others = by_id.get(ids.get(r["id"])), [x for x in found[r["body"][key]] + named.get(r["body"].get("name"), []) if x["id"] != ids.get(r["id"])]
+                now = by_id.get(ids.get(r["id"]))
+                wrong = self._differing(kind, r, now, mine["assets"], used) if now else []
+                others = [x for x in found[r["body"][key]] + named.get(r["body"].get("name"), []) if x["id"] != ids.get(r["id"])]
                 if r.get("asset") in no_asset:
                     left.append({"kind": kind, "id": r["id"], "why": f"{r['asset']}, the record it belongs to, is left out"})
                 elif others:
@@ -139,11 +141,11 @@ class Delivery:
                         no_asset.add(r["id"])
                 elif now is None:
                     make[kind].append(r)
-                elif stuck := [LINKS[f] for f in self._differing(kind, r, now, mine["assets"], used) if f in LINKS and not r["body"].get(f)]:
+                elif stuck := [LINKS[f] for f in wrong if f in LINKS and not r["body"].get(f)]:
                     left.append({"kind": kind, "id": r["id"], "why": f"its {' and '.join(stuck)} is empty in your files but not in Atlas, and an import can't empty it. Empty it there by hand, then prepare again"})
-                    if kind == "assets" and not atlas.same_text(now["name"], r["body"]["name"]):  # its work orders would look for a name that isn't there
+                    if kind == "assets" and "name" in wrong:  # its work orders would look for a name that isn't there
                         no_asset.add(r["id"])
-                elif self._differing(kind, r, now, mine["assets"], used):
+                elif wrong:
                     change[kind].append(r)
                     was[kind, r["id"]] = {"was_id": now["id"], "was": atlas.shown(kind, now)}
                 else:
@@ -235,7 +237,7 @@ class Delivery:
         job = self.d._one("SELECT * FROM jobs WHERE project_id=? ORDER BY id DESC LIMIT 1", lane(p["id"]))
         state = ("sent" if row["result"] else "nothing to send" if not plan["requests"] else "waiting for approval" if not row["approved"]
                  else "stopped" if job and job["state"] == "failed" else "being sent")
-        late = [dict(r) for r in self.con.execute("SELECT address,kind,name FROM repeats WHERE project_id=? ORDER BY address,kind,name", (p["id"],))]
+        late = [dict(r) for r in self.con.execute("SELECT address,kind,name FROM maybe_twice WHERE project_id=? ORDER BY address,kind,name", (p["id"],))]
         if late and state in ("sent", "nothing to send"):
             state = "check again"
         return {"digest": row["digest"], "state": state, "current": self.d._version(p) == row["version"], "plan": plan, "approved_by": row["approved_by"],
@@ -401,7 +403,7 @@ class Delivery:
                 owner = held["project_id"] if held else p["id"]  # the extra copy is next to the record of the one that sent the name last
                 if not still_ours or owner != p["id"]:
                     twice += 1
-                    self.con.execute("INSERT INTO repeats VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET until=MAX(until,excluded.until)",
+                    self.con.execute("INSERT INTO maybe_twice VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET until=MAX(until,excluded.until)",
                                      (owner, *name[:3], body[atlas.KEY[request["kind"]]], item["id"], plan["account"]["id"], until))
             if twice:
                 self.con.execute("INSERT INTO log(at,project_id,actor,action,detail) VALUES(?,?,'agent:worker','sent a request again by mistake',?)",
@@ -581,17 +583,18 @@ class Delivery:
         """
         began, extra, settled, kept = time.time(), [], [], []
         where = (p["id"], client.where, str(account["company"]))
-        rows = self.con.execute("SELECT * FROM repeats WHERE project_id=? AND address=? AND company=? ORDER BY name", where).fetchall()
+        rows = self.con.execute("SELECT * FROM maybe_twice WHERE project_id=? AND address=? AND company=? ORDER BY name", where).fetchall()
         for kind in KINDS:
             some, mine = [r for r in rows if r["kind"] == kind], self._mine(p, account, kind)
             if not some:
                 continue
             found = client.by_key(kind, [r["name"] for r in some])
-            there = {x["id"] for x in client.find(kind, "id", sorted({mine[r["key"]] for r in some if r["key"] in mine}))}
+            there = {x["id"] for x in client.find(kind, "id", sorted(mine.values()))}
             for r in some:
+                key = next((k for k in mine if kind == "locations" and k.casefold() == r["key"].casefold()), r["key"])  # another project may write it with other capitals
                 others = [x for x in found[r["name"]] if x["id"] not in mine.values() and x.get("createdBy", r["maker"]) == r["maker"]]
-                if len(others) == 1 and mine.get(r["key"]) not in there:
-                    kept.append((kind, r["key"], others[0]["id"]))
+                if len(others) == 1 and mine.get(key) not in there:
+                    kept.append((kind, key, others[0]["id"]))
                 elif others:
                     extra.append({"kind": kind, "what": r["name"], "numbers": [x.get("customId") for x in others]})
                     continue
@@ -602,6 +605,6 @@ class Delivery:
             still()
             for kind, key, number in kept:
                 self._note(p, {"address": client.where, "account": account}, kind, key, number)
-            self.con.executemany("DELETE FROM repeats WHERE project_id=? AND address=? AND company=? AND kind=? AND name=? AND until<=?", settled)
+            self.con.executemany("DELETE FROM maybe_twice WHERE project_id=? AND address=? AND company=? AND kind=? AND name=? AND until<=?", settled)
         self.d._tx(write)
         return extra

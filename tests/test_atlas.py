@@ -1061,6 +1061,10 @@ class Sending(WithStub):
         self.assertEqual(([x["id"] for x in got["plan"]["left_out"]], got["state"], self.titles()), (["A"], "sent", ["W1: Leak"]))
         self.choose("equipment", site=None, description=None)
         self.assertEqual([x["id"] for x in self.a.prepare(BOT, "H")["plan"]["left_out"]], ["A", "W1"], "they would look for a name that Atlas doesn't have")
+        self.choose("equipment", site=None)
+        next(iter(self.stub.rows["assets"].values()))["name"] = "PUMP (A)"
+        self.stub.rows["work-orders"].clear()
+        self.assertEqual([x["id"] for x in self.a.prepare(BOT, "H")["plan"]["left_out"]], ["A", "W1"], "the sender looks for a name with its capitals")
 
     def test_a_single_new_record_that_was_edited_at_once_is_not_lost(self):
         self.loaded(wo=ORDERS[:1])
@@ -1124,6 +1128,30 @@ class Sending(WithStub):
             self.assertEqual(self.run_one("H")["state"], "stopped")
         self.assertEqual((self.titles(), self.mine()), (["W1", "W1", "W2", "W2"], {}))
         self.assertEqual((self.a.latest("K")["state"], len(self.a.check("K")["extra_copies"])), ("check again", 2))
+
+    def test_a_repeat_of_a_location_is_found_under_other_capitals(self):
+        """Another project can write the same location with other capitals. Atlas takes them for one name."""
+        self.full([["A", "Pump", "north", "", "", "Active"]], [["W1", "A", "Leak", "2025-01-05", "", "Open", ""]])
+        self.assertEqual(self.send()["state"], "sent")
+        where = (self.d.project("H")["id"], self.stub.url, "1", "locations", "North", "North", self.a.client.account()["id"], time.time())
+        self.d.con.execute("INSERT INTO maybe_twice VALUES(?,?,?,?,?,?,?,?)", where)
+        known = self.mine("locations")
+        self.stub.save("locations", [{"name": "North"}])
+        self.assertEqual([x["what"] for x in self.a.check("H")["extra_copies"]], ["North"])
+        self.assertEqual((self.a.latest("H")["state"], self.mine("locations")), ("check again", known))
+        del self.stub.rows["locations"][known["north"]]
+        self.assertEqual((self.a.check("H")["extra_copies"], list(self.mine("locations"))), ([], ["north"]))
+
+    def test_other_capitals_in_an_assets_name_are_put_right_before_its_work_orders(self):
+        self.loaded([["A", "Pump", "", "", "Active"]], ORDERS[:1])
+        self.stub.next = [None, "refused"]
+        self.assertEqual(self.send()["state"], "stopped")
+        next(iter(self.stub.rows["assets"].values()))["name"] = "PUMP (A)"
+        got = self.a.prepare(BOT, "H")
+        self.assertEqual([(x["id"], x["was"]["name"]) for x in got["plan"]["requests"][0]["items"]], [("A", "PUMP (A)")])
+        self.approve()
+        self.work()
+        self.assertEqual((self.a.latest("H")["state"], self.a.check("H")["ok"], len(self.titles())), ("sent", True, 1))
 
     def test_after_the_last_try_it_says_that_it_stopped(self):
         self.loaded()
@@ -1203,7 +1231,7 @@ class Page(WithStub):
         self.loaded()
         self.send()
         project = self.d.project("H")["id"]
-        self.d.con.execute("INSERT INTO repeats VALUES(?,?,'1','work-orders','W1','W1',1,?)", (project, self.stub.url, time.time()))
+        self.d.con.execute("INSERT INTO maybe_twice VALUES(?,?,'1','work-orders','W1','W1',1,?)", (project, self.stub.url, time.time()))
         page = self.see()
         self.assertIn("may be in Atlas twice", page)
         self.assertIn("work orders <code>W1</code>", page)
