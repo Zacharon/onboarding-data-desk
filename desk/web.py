@@ -18,10 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
 from socketserver import TCPServer
+from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import worker
-from .core import Desk, Person, Refused
+from . import web_atlas, worker
+from .core import Desk, Person, Refused, packs
 from .readers import MAX_BYTES, BadFile
 from .target import TargetError
 
@@ -41,12 +42,12 @@ button{cursor:pointer;font-weight:600}button.main{background:var(--act);border-c
 form.row,.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}label{display:block;font-size:.875rem;font-weight:600}label>*{display:block;font-weight:400;font-size:1rem;margin-top:3px}
 .note{border-left:4px solid var(--look);background:var(--lookS);padding:10px 14px;margin:12px 0}.err{border-color:var(--stop);background:var(--stopS)}.big{font-size:1.5rem;font-weight:700;margin:0}
 .ticks{flex-basis:100%}label.tick{display:flex;gap:8px;align-items:start;padding:5px 0}label.tick>*{margin:0}label.tick input{min-height:0;margin-top:5px}
-details summary{cursor:pointer;padding:4px 0}@media print{header,form{display:none}body{background:#fff}section{break-inside:avoid}}
+details summary{cursor:pointer;padding:4px 0}pre{font:.85rem/1.45 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--ground);padding:10px}.sent td:last-child{min-width:18rem}@media print{header,form{display:none}body{background:#fff}section{break-inside:avoid}}
 """
 CODES = {"missing": "Required cell is blank", "ambiguous_date": "Date can be read two ways", "partial_date": "Date has no day", "bad_date": "Not a real date",
          "future_date": "Date is in the future", "bad_amount": "Amount isn't clear", "bad_number": "Number isn't clear", "out_of_range": "Number is out of range",
          "unknown_value": "Word isn't on the list", "damaged_id": "ID was damaged by a spreadsheet", "conflicting_duplicate": "Two different rows share an ID",
-         "no_match": "Points to equipment that isn't loaded", "wrong_order": "Dates are in the wrong order", "swapped_date": "Day and month may be switched", "placeholder_date": "Date looks like a stand-in for “none”",
+         "no_match": "Points to a record that isn't loaded", "wrong_order": "Dates are in the wrong order", "swapped_date": "Day and month may be switched", "placeholder_date": "Date looks like a stand-in for “none”",
          "broken_cell": "Cell was damaged by a spreadsheet", "ditto": "Means “same as above”", "footer_row": "Looks like a total or note", "repeated_header": "Repeats the column names",
          "heading_row": "May be a heading", "unclear_unit": "Unit isn’t clear", "vendor_rejected": "The new system refused this row",
          "already_there": "The new system already has this ID", "too_big": "The new system says this row is too large"}
@@ -105,10 +106,10 @@ class App:
         self.worker.start()
 
     # ---- request handling ----------------------------------------------------
-    def send(self, h, code, body="", headers=()):
-        data = body.encode()
+    def send(self, h, code, body="", headers=(), kind="text/html; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode()
         h.send_response(code)
-        for k, v in [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+        for k, v in [("Content-Type", kind), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
                      ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
                      ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"), *headers]:
             h.send_header(k, v)
@@ -155,6 +156,9 @@ class App:
                     return self.send(h, 303, "", [("Location", f"{back}?error={quote(str(x))}")])
                 return self.send(h, 303, "", [("Location", where)])
             try:
+                if parts[2:4] == ["atlas", "file"] and len(parts) == 5 and parts[0] == "p":
+                    return self.send(h, 200, web_atlas.file(desk, self.person, parts[1], parts[4]), [("Content-Disposition", f'attachment; filename="{parts[4]}"')],
+                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 return self.send(h, 200, self.page(desk, parts, query))
             except Refused as x:
                 return self.send(h, 404, self.shell("Not found", f"<h1>Not found</h1><p>{e(x)}</p><p><a href='/'>All projects</a></p>"))
@@ -183,7 +187,7 @@ class App:
         def one(k, default=""):
             return f.get(k, [default])[0]
         if parts == ["new"]:
-            p = d.create(self.person, one("name"))
+            p = d.create(self.person, one("name"), one("pack", "facility"))
             return f"/p/{quote(p['name'], safe='')}"
         if len(parts) < 3 or parts[0] != "p":
             raise Refused("unknown action")
@@ -241,6 +245,10 @@ class App:
             if d.target.remote:
                 self.start_worker()
             return home
+        if rest[0] == "atlas":
+            if web_atlas.act(d, self.person, name, rest, one):
+                self.start_worker()
+            return f"{home}/atlas"
         raise Refused("unknown action")
 
     # ---- pages ---------------------------------------------------------------
@@ -249,7 +257,7 @@ class App:
         if name:
             base = f"/p/{quote(name, safe='')}"
             nav = "<nav aria-label='Project'>" + "".join(
-                f'<a href="{base}{path}"{" aria-current=page" if here == path else ""}>{t}</a>' for path, t in [("", "Overview"), ("/held", "Held rows"), ("/report", "Go-live report")]) + "</nav>"
+                f'<a href="{base}{path}"{" aria-current=page" if here == path else ""}>{t}</a>' for path, t in [("", "Overview"), ("/held", "Held rows"), ("/report", "Go-live report"), ("/atlas", "Send to Atlas CMMS")]) + "</nav>"
         return (f"<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                 f"{'<meta http-equiv=refresh content=2>' if refresh else ''}<title>{e(title)}</title><style>{CSS}</style>"
                 f"<header><div class=row style='justify-content:space-between;align-items:center'><a href='/'>All projects</a>{nav}</div></header><main>{body}</main></html>")
@@ -262,8 +270,9 @@ class App:
         if not parts:
             rows = "".join(f"<tr><td><a href='/p/{quote(p['name'], safe='')}'>{e(p['name'])}</a><td>{e(p['as_of'])}" for p in d._all("SELECT * FROM projects ORDER BY id DESC"))
             table = f"<section><table><tr><th>Project<th>Started{rows}</table></section>" if rows else ""
+            kinds = options([(k, v["title"]) for k, v in packs().items()], "facility")
             return self.shell("Projects", f"<h1>Projects</h1>{flash}{table}<section><h2>Start a project</h2>{self.form_open('/new', 'class=row')}"
-                              "<label>Customer name<input name=name required></label><button class=main>Create project</button></form></section>")
+                              f"<label>Customer name<input name=name required></label><label>What they keep track of<select name=pack>{kinds}</select></label><button class=main>Create project</button></form></section>")
         if parts[0] != "p" or len(parts) < 2:
             raise Refused("that page doesn't exist")
         name, rest = parts[1], parts[2:]
@@ -279,7 +288,16 @@ class App:
             return self.report(d, p, base, flash)
         if rest == ["preview"]:
             return self.preview(d, p, base)
+        if rest == ["atlas"]:
+            return self.atlas(d, p, base, flash)
         raise Refused("that page doesn't exist")
+
+    def atlas(self, d, p, base, flash):
+        ui = SimpleNamespace(e=e, tag=tag, say=say, form=lambda path, inside: f"{self.form_open(f'{base}/{path}')}{inside}</form>")
+        body, busy = web_atlas.page(ui, d, p, base, flash)
+        if busy and not (self.worker and self.worker.is_alive()):
+            self.start_worker()
+        return self.shell("Send to Atlas CMMS", body, p["name"], "/atlas", refresh=busy)
 
     def overview(self, d, p, base, flash):
         pack, files, out, ready = d.pack(p), {f["entity"]: f for f in d.files(p)}, [], True
@@ -366,6 +384,7 @@ class App:
 
     def held(self, d, p, base, flash):
         out, pack = [], d.pack(p)
+        first = next(iter(pack["entities"]))
         items = [x for x in d.problems(p["name"])]
         waiting = [x for x in items if x["code"] == "no_match" and not x["hint"]]
         for (ent, code, field, raw), g in groupby(items, key=lambda x: (x["entity"], x["code"], x["field"], x["raw"])):
@@ -380,11 +399,11 @@ class App:
                         f"<p class=small>{nice(ent)}, {'row' if len(g) == 1 else f'{len(g)} rows:'} {nums}</p>{self.form_open(base + '/held/decide', 'class=row')}<input type=hidden name=entity value={ent}><input type=hidden name=field value={field}>"
                         + (self.pick_rows(d, g) if one_by_one else "".join(f"<input type=hidden name=row value={x['row_no']}>" for x in g)) +
                         f"<label>Decision<select name=action>{options(acts[::-1] if one_by_one else acts, 'skip' if one_by_one else 'set')}</select></label><label>Value{box}</label><label>Reason<input name=reason required placeholder='Who confirmed it, or why'></label><button>{'Save for the ticked rows' if one_by_one else f"Save for {len(g)} {'row' if len(g) == 1 else 'rows'}"}</button></form></section>"))
-        # Equipment first: fixing it clears most work order rows.
+        # In the pack's order, so equipment comes first: fixing it clears most work order rows.
         shown = [t[-1] for t in sorted(out, key=lambda t: t[:3])]
         n = len({(x["entity"], x["row_no"]) for x in items})
         intro = (f"<p>{n:,} rows weren’t loaded because something in them isn’t clear. Answers take effect the next time you load.</p>"
-                 + (f"<p class=note>{len(waiting):,} of these problems are work orders for equipment that isn’t loaded. Fix the equipment rows first, load again, and many will clear.</p>" if waiting else "")) if items else "<p>No rows are held.</p>"
+                 + (f"<p class=note>{len(waiting):,} of these problems are rows that point to a record in {nice(first).lower()} that isn’t loaded. Fix the {nice(first).lower()} rows first, load again, and many will clear.</p>" if waiting else "")) if items else "<p>No rows are held.</p>"
         gave = d.decisions(p["name"])
         past = "".join(f"<tr><td>{nice(x['entity'])} row {x['row_no']}<td>{nice(x['field']) if x['field'] else 'Whole row'}<td>{e({'blank': 'Leave empty', 'skip': 'Don’t load'}.get(x['action']) or 'Use ' + x['value'])}"
                        f"<td>{e(x['reason'])}<br><small>{e(x['by'])}</small><td>{self.form_open(base + '/held/undo')}<input type=hidden name=id value={x['id']}><button aria-label='Take back the answer for row {x['row_no']}'>Take back</button></form>" for x in gave[:200])

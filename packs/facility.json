@@ -1,5 +1,6 @@
 {
  "name": "facility",
+ "title": "Buildings and equipment",
  "entities": {
   "equipment": {
    "key": "asset_tag",
@@ -36,6 +37,29 @@
     "total_cost": {"type": "money", "wrong_units": ["cad", "aud", "nzd", "eur", "euro", "euros", "gbp", "pounds", "mxn", "chf", "jpy", "inr", "cents", "000", "000s", "thousand", "thousands", "million", "millions", "mm", "k"], "right_units": ["usd"], "about": "Full cost of the work order. Not only labor or only parts."},
     "site": {"type": "text", "about": "Building, facility, street or address where the work was done."}
    }
+  }
+ },
+ "sample": {"customer": "Cedar Hollow Hospital (made up)", "as_of": "2026-12-01", "files": {"equipment": "equipment.csv", "work_orders": "work_orders.csv"}, "rows": {"equipment": 12, "work_orders": 12}},
+ "atlas": {
+  "assets": {
+   "entity": "equipment", "text": "description",
+   "fields": {"barCode": "asset_tag", "category": "category", "locationName": "site", "area": "room", "manufacturer": "manufacturer", "model": "model", "serialNumber": "serial_number", "acquisitionCost": "purchase_cost"},
+   "words": {
+    "status": {"from": "status", "label": "Status in the old system", "to": {"active": "Operational", "out_of_service": "Down", "retired": "Down"}, "blank": "Operational", "note": ["retired", ""]},
+    "archived": {"from": "status", "to": {"active": "No", "out_of_service": "No", "retired": "Yes"}, "blank": "No"}
+   },
+   "notes": [["Department", "department"], ["Installed", "install_date"], ["Months between maintenance visits", "pm_interval_months"], ["Last maintenance", "last_pm_date"]]
+  },
+  "work-orders": {
+   "entity": "work_orders", "text": "description", "asset": "asset_tag",
+   "fields": {"locationName": "site"},
+   "words": {
+    "category": {"from": "work_type", "to": {"repair": "Repair", "preventive": "Preventive", "inspection": "Inspection", "other": "Other"}, "blank": null},
+    "priority": {"from": "priority", "label": "Priority in the old system", "to": {"emergency": "High", "high": "High", "normal": "Medium", "low": "Low"}, "blank": "None", "note": ["emergency"]},
+    "status": {"from": "status", "label": "Status in the old system", "to": {"open": "Open", "in_progress": "In Progress", "completed": "Complete", "cancelled": "On hold"}, "blank": "Open", "note": ["cancelled", ""]},
+    "archived": {"from": "status", "to": {"open": "No", "in_progress": "No", "completed": "No", "cancelled": "Yes"}, "blank": "No"}
+   },
+   "notes": [["Opened", "opened_at"], ["Completed", "completed_at"], ["Done by", "technician"], ["Labor hours", "labor_hours"], ["Total cost (USD)", "total_cost"]]
   }
  }
 }

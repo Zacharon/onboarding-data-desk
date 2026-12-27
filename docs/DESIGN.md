@@ -49,6 +49,33 @@ Just before every try, the worker checks that no other worker has taken over its
 - **The preview can't know what the vendor will refuse.** It counts those rows as created.
 - **One operator, one computer.** The page has no user accounts. The databases and the log are only as private as the folder they are in. The databases hold customer values. The request log doesn't.
 
-## Connecting a real vendor
+## Atlas CMMS is different
+
+Atlas has no idempotency keys and no record versions, and it answers "success" even when it saved nothing. So it doesn't use the outbox above. It has its own sender in `desk/delivery.py`, which sends the records of the local copy.
+
+**A person approves the exact text.** Preparing stores the whole content: every request as the text that will go out, the address, the account, and what is left out. The approval is the SHA-256 of all that. Just before each request the sender checks that the stored text still has that hash, that the approval is less than a day old, and that nothing changed in the project. It sends the stored text and makes nothing new. The command line and scripts have no way to approve.
+
+**An interrupted run looks before it sends again.** Each request is marked as sent when the connection is open and only the sending is left. A worker that was asleep finds out there that somebody else took over. Whoever carries on looks for its records first. Atlas saves a request whole or not at all. So one new record from this account, under a name that wasn't there just before, shows that all of it arrived. If none is there, the first try could still arrive, so it waits an hour before it sends the request again. If a request holds only corrections, each of them has to have every approved field and link. Somebody else's edit isn't taken for one. Either way, the comparison at the end looks at every field, so an edit that came after the request is named there. The one exception is a new title, below.
+
+**It only takes records for its own if its account made them.** Atlas says who created each record. A record with the right title that somebody else made is left alone, and the delivery stops. A new location also has to be one that wasn't there when the plan was made. Another project in the same data folder must not have sent that name since. Its other fields may have been edited in the meantime. It still counts, and the comparison names what is different.
+
+**One name belongs to one project.** Two projects in a data folder can send to the same company. Before a request leaves, its names are reserved in the same step that marks it as sent. Another project can't send them until there is an answer or an hour has passed, and it has to look in Atlas again after that. Only a worker whose turn it still is can write down the numbers of what arrived.
+
+**A name has to lead to the record that was approved.** Atlas links by name, so the app keeps the number of every location and asset it uses or makes. Before each request it looks again whether the names still lead to those numbers.
+
+**It doesn't overwrite what someone did meanwhile.** For each record that would be replaced, the plan keeps what Atlas held. If that is different just before the request, it stops.
+
+Where it doesn't hold:
+
+- **A request arrives more than an hour late.** Then work orders and locations are there twice. Assets aren't, because Atlas refuses a second one with the same barcode. If the readback was already done, only `python -m desk atlas check` shows it.
+- **The computer sleeps for more than an hour between the last look at the clock and the sending,** and the connection survives that. The worker notices afterwards that a second request went out. The page then says "Check again", with the names and the address, until a comparison there finds no extra copy under any of those names. If that worker's process ends before it can write this down, only `python -m desk atlas check` shows it.
+- **The same records arrive some other way from the same account,** while a lost request is being waited for. Another data folder with the same files could do that. They count as the ones that were sent, because nothing in Atlas tells them apart. The comparison names every field that is different. The reservation of names only covers one data folder.
+- **Someone gives a new work order or location another name before the app has found it,** while an answer is missing. Atlas can only be searched by the name, so the app takes the record for one that didn't arrive. Once it is sent again, both are there, and no report names the renamed one. An asset is found by its barcode.
+- **Someone changes a record in the moment between the last look and the request.** The import overwrites it. Atlas offers no way to prevent that.
+- **Someone adds a record with the same name or title in that moment.** The readback shows it as there twice.
+- **The data folder is lost.** It holds Atlas's own IDs for the records. Without it, they count as somebody else's and are left alone.
+- **Someone with full access to this computer** can change the database and the hash together. The approval protects against mistakes and against agents that use the commands, not against that.
+
+## Connecting another vendor
 
 Change `_once`, `_lookup`, `_send` and `read` in `desk/http_target.py`: the addresses, the login and the shape of a record. The outbox, the queue, the report and undo stay. Leave out, in `read`, any field the vendor adds by itself, or the report counts it as a difference. Add the vendor's error codes to `WORDS`. A code that isn't there is shown as "other", because a vendor's own text could contain the token. Then run the tests and the chaos run against a copy of that vendor's behaviour before any customer data goes near it.

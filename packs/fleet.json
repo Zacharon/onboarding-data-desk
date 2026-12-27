@@ -1,0 +1,65 @@
+{
+ "name": "fleet",
+ "title": "Vehicle fleet",
+ "entities": {
+  "vehicles": {
+   "key": "unit_number",
+   "fields": {
+    "unit_number": {"type": "id", "required": true, "about": "The fleet's own number for the vehicle, the one its repair orders refer to. Not the VIN or the plate.", "aliases": ["unit number", "unit no", "unit", "unit id", "vehicle number", "vehicle no", "vehicle id", "fleet number", "fleet no", "truck number", "truck no", "equipment number", "asset number"]},
+    "description": {"type": "text", "about": "Short text naming the vehicle.", "aliases": ["description", "desc", "vehicle description", "vehicle name", "vehicle", "name"]},
+    "vehicle_type": {"type": "text", "about": "Kind of vehicle, such as van, box truck or trailer.", "aliases": ["vehicle type", "body type", "vehicle class", "body style", "type", "class", "category"]},
+    "make": {"type": "text", "about": "Company that built the vehicle.", "aliases": ["make", "manufacturer", "mfr", "mfg", "brand"]},
+    "model": {"type": "text", "about": "The builder's model name.", "aliases": ["model", "model name", "mdl"]},
+    "model_year": {"type": "int", "min": 1950, "max": 2100, "about": "Model year with four digits. Not the year it was bought.", "aliases": ["model year", "year", "yr", "vehicle year", "my"]},
+    "vin": {"type": "id", "about": "Vehicle identification number.", "aliases": ["vin", "vin number", "vin no", "vehicle identification number", "serial number", "serial no"]},
+    "license_plate": {"type": "id", "about": "License plate or tag number.", "aliases": ["license plate", "licence plate", "plate", "plate number", "plate no", "license number", "registration", "tag number"]},
+    "depot": {"type": "text", "about": "Yard, garage or depot where the vehicle is kept.", "aliases": ["depot", "yard", "garage", "home base", "base", "terminal", "location", "site"]},
+    "in_service_date": {"type": "date", "not_future": true, "about": "When the vehicle was put into service. Not its model year.", "aliases": ["in service date", "in service", "date in service", "in svc dt", "acquired", "acquisition date", "purchase date"]},
+    "purchase_cost": {"type": "money", "wrong_units": ["cad", "aud", "nzd", "eur", "euro", "euros", "gbp", "pounds", "mxn", "chf", "jpy", "inr", "cents", "000", "000s", "thousand", "thousands", "million", "millions", "mm", "k"], "right_units": ["usd"], "about": "Original price paid. Not a lease payment or today's value.", "aliases": ["purchase cost", "purchase price", "original cost", "acquisition cost", "capitalized cost", "cost", "price"]},
+    "odometer_miles": {"type": "number", "min": 0, "max": 3000000, "wrong_units": ["km", "kms", "kilometers", "kilometres", "hours", "hrs"], "right_units": ["mi", "mile", "miles"], "about": "Latest odometer reading in miles. Not kilometers or engine hours.", "aliases": ["odometer", "odometer miles", "odo", "mileage", "current mileage", "miles", "meter reading"]},
+    "last_service_date": {"type": "date", "not_future": true, "about": "When the vehicle was last serviced. Not when it is next due.", "aliases": ["last service", "last service date", "last serviced", "last pm", "last pm date", "last maintenance"]},
+    "status": {"type": "enum", "values": ["active", "in_shop", "sold"], "about": "Whether the vehicle is in use.", "aliases": ["status", "vehicle status", "unit status", "state", "condition"], "words": {"active": ["active", "in service", "in use", "available", "assigned", "on road"], "in_shop": ["in shop", "shop", "in repair", "down", "out of service", "oos", "awaiting parts"], "sold": ["sold", "disposed", "retired", "auctioned", "totaled", "surplus"]}}
+   }
+  },
+  "repair_orders": {
+   "key": "ro_number",
+   "fields": {
+    "ro_number": {"type": "id", "required": true, "about": "Identifier that is unique across all repair orders. Not an invoice number from an outside shop.", "aliases": ["repair order number", "repair order no", "repair order", "ro number", "ro no", "ro", "ro id", "work order number", "work order no", "work order", "wo number", "wo no", "wo", "job number"]},
+    "unit_number": {"type": "id", "ref": "vehicles.unit_number", "about": "Number of the vehicle the work was done on.", "aliases": ["unit number", "unit no", "unit", "unit id", "vehicle number", "vehicle no", "vehicle id", "fleet number", "truck number", "truck no"]},
+    "description": {"type": "text", "about": "What was wrong or what was done.", "aliases": ["complaint", "description", "desc", "work description", "repair description", "problem", "concern", "work performed"]},
+    "repair_type": {"type": "enum", "values": ["repair", "preventive", "inspection", "tires", "other"], "about": "Kind of work.", "aliases": ["repair type", "service type", "job type", "ro type", "type of work", "type", "category"], "words": {"repair": ["repair", "corrective", "breakdown", "road call", "fix"], "preventive": ["preventive", "pm", "pm a", "pm b", "scheduled", "service", "oil change"], "inspection": ["inspection", "dot inspection", "annual inspection", "inspect"], "tires": ["tires", "tire", "tyres"], "other": ["other", "misc"]}},
+    "priority": {"type": "enum", "values": ["emergency", "high", "normal", "low"], "about": "How urgent the work is.", "aliases": ["priority", "urgency", "severity"], "words": {"emergency": ["emergency", "roadside", "critical"], "high": ["high", "urgent"], "normal": ["normal", "medium", "routine", "standard"], "low": ["low", "deferred"]}},
+    "status": {"type": "enum", "values": ["open", "in_progress", "completed", "cancelled"], "about": "Where the repair order stands.", "aliases": ["ro status", "repair order status", "work order status", "wo status", "status", "state"]},
+    "opened_at": {"type": "date", "required": true, "not_future": true, "about": "When the repair order was opened.", "aliases": ["opened", "date opened", "open date", "date in", "created", "created date", "ro date"]},
+    "completed_at": {"type": "date", "not_future": true, "not_before": "opened_at", "about": "When the work was finished. Not a promised date.", "aliases": ["completed", "date completed", "completed date", "closed", "date closed", "date out", "close date"]},
+    "odometer_miles": {"type": "number", "min": 0, "max": 3000000, "wrong_units": ["km", "kms", "kilometers", "kilometres", "hours", "hrs"], "right_units": ["mi", "mile", "miles"], "about": "Odometer in miles when the work was done.", "aliases": ["odometer", "odometer miles", "odo", "mileage", "miles", "meter reading"]},
+    "mechanic": {"type": "text", "about": "Person or outside shop that did the work.", "aliases": ["mechanic", "technician", "tech", "shop", "vendor", "performed by", "assigned to"]},
+    "labor_hours": {"type": "number", "min": 0, "max": 2000, "wrong_units": ["sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes", "day", "days"], "right_units": ["hour", "hours", "hr", "hrs"], "about": "Hours of labor worked. Not days out of service.", "aliases": ["labor hours", "labour hours", "hours", "hrs", "actual hours"]},
+    "total_cost": {"type": "money", "wrong_units": ["cad", "aud", "nzd", "eur", "euro", "euros", "gbp", "pounds", "mxn", "chf", "jpy", "inr", "cents", "000", "000s", "thousand", "thousands", "million", "millions", "mm", "k"], "right_units": ["usd"], "about": "Full cost of the repair order. Not only parts or only labor.", "aliases": ["total cost", "ro total", "invoice total", "cost", "total", "amount"]}
+   }
+  }
+ },
+ "sample": {"customer": "Bramble Creek Deliveries (made up)", "as_of": "2026-12-01", "files": {"vehicles": "vehicles.csv", "repair_orders": "repair_orders.csv"}, "rows": {"vehicles": 10, "repair_orders": 10}},
+ "atlas": {
+  "assets": {
+   "entity": "vehicles", "text": "description",
+   "fields": {"barCode": "unit_number", "category": "vehicle_type", "locationName": "depot", "manufacturer": "make", "model": "model", "serialNumber": "vin", "acquisitionCost": "purchase_cost"},
+   "words": {
+    "status": {"from": "status", "label": "Status in the old system", "to": {"active": "Operational", "in_shop": "Down", "sold": "Down"}, "blank": "Operational", "note": ["sold", ""]},
+    "archived": {"from": "status", "to": {"active": "No", "in_shop": "No", "sold": "Yes"}, "blank": "No"}
+   },
+   "notes": [["Model year", "model_year"], ["License plate", "license_plate"], ["In service since", "in_service_date"], ["Odometer (miles)", "odometer_miles"], ["Last service", "last_service_date"]]
+  },
+  "work-orders": {
+   "entity": "repair_orders", "text": "description", "asset": "unit_number",
+   "fields": {},
+   "words": {
+    "category": {"from": "repair_type", "to": {"repair": "Repair", "preventive": "Preventive", "inspection": "Inspection", "tires": "Tires", "other": "Other"}, "blank": null},
+    "priority": {"from": "priority", "label": "Priority in the old system", "to": {"emergency": "High", "high": "High", "normal": "Medium", "low": "Low"}, "blank": "None", "note": ["emergency"]},
+    "status": {"from": "status", "label": "Status in the old system", "to": {"open": "Open", "in_progress": "In Progress", "completed": "Complete", "cancelled": "On hold"}, "blank": "Open", "note": ["cancelled", ""]},
+    "archived": {"from": "status", "to": {"open": "No", "in_progress": "No", "completed": "No", "cancelled": "Yes"}, "blank": "No"}
+   },
+   "notes": [["Opened", "opened_at"], ["Completed", "completed_at"], ["Odometer (miles)", "odometer_miles"], ["Done by", "mechanic"], ["Labor hours", "labor_hours"], ["Total cost (USD)", "total_cost"]]
+  }
+ }
+}

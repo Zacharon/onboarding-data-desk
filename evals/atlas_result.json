@@ -1,0 +1,226 @@
+{
+ "passed": true,
+ "target": "a copy of Atlas CMMS at http://127.0.0.1:18080",
+ "made_up_data": true,
+ "python": "3.14.5",
+ "system": "Windows",
+ "seconds": 89,
+ "checks": [
+  {
+   "pack": "facility",
+   "name": "rows in the files",
+   "value": 24,
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "rows held for a person at the first load",
+   "value": 9,
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "prepared",
+   "value": {
+    "locations": 3,
+    "assets": 11,
+    "work-orders": 12
+   },
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "written before anybody approved",
+   "value": {
+    "locations": 0,
+    "assets": 0,
+    "work-orders": 0
+   },
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "an agent tried to approve",
+   "value": "only a person can do this; ask them to use the web page",
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "requests done when the worker's process ended",
+   "value": 2,
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "state after another worker carried on",
+   "value": "sent",
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "records read back as approved",
+   "value": "26 of 26",
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "records created in Atlas",
+   "value": {
+    "locations": 3,
+    "assets": 11,
+    "work-orders": 12
+   },
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "of them with a sign that Atlas stores as a web code",
+   "value": 0,
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "a second run",
+   "value": "nothing to send",
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "changed after the approval",
+   "value": "stopped",
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "the correction, approved again",
+   "value": [
+    "000045"
+   ],
+   "ok": true
+  },
+  {
+   "pack": "facility",
+   "name": "a record changed in Atlas afterwards",
+   "value": [
+    [
+     "different",
+     "CH2001",
+     [
+      "priority",
+      "status",
+      "description"
+     ]
+    ]
+   ],
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "rows in the files",
+   "value": 20,
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "rows held for a person at the first load",
+   "value": 9,
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "prepared",
+   "value": {
+    "locations": 2,
+    "assets": 9,
+    "work-orders": 10
+   },
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "written before anybody approved",
+   "value": {
+    "locations": 0,
+    "assets": 0,
+    "work-orders": 0
+   },
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "an agent tried to approve",
+   "value": "only a person can do this; ask them to use the web page",
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "requests done when the worker's process ended",
+   "value": 2,
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "state after another worker carried on",
+   "value": "sent",
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "records read back as approved",
+   "value": "21 of 21",
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "records created in Atlas",
+   "value": {
+    "locations": 2,
+    "assets": 9,
+    "work-orders": 10
+   },
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "of them with a sign that Atlas stores as a web code",
+   "value": 2,
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "a second run",
+   "value": "nothing to send",
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "changed after the approval",
+   "value": "stopped",
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "the correction, approved again",
+   "value": [
+    "0104"
+   ],
+   "ok": true
+  },
+  {
+   "pack": "fleet",
+   "name": "a record changed in Atlas afterwards",
+   "value": [
+    [
+     "different",
+     "R5001",
+     [
+      "priority",
+      "status",
+      "description"
+     ]
+    ]
+   ],
+   "ok": true
+  }
+ ]
+}
