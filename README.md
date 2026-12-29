@@ -2,6 +2,8 @@
 
 When a hospital moves its equipment list into a new system, the spreadsheet has mistakes in it. An importer that guesses puts the wrong date or price in the new system, and nobody notices. This one stops at each unclear row and asks a person. It knows two kinds of business, hospitals and vehicle fleets, and it can send the clean records to Atlas CMMS.
 
+Download the [five-question walkthrough](docs/review-sample.html) using GitHub’s **Download raw file** button, then open it in a browser. Start with the bed and the fire door that share a tag. This illustrated practice run works offline without Python or an upload. To run the actual importer, [try the full sample](#try-it-in-five-minutes).
+
 ![The Held rows page. Two rows share tag 000049, and a purchase cost is written as $48k. Each has a place for a decision, a value and a reason.](docs/held-rows.png)
 
 **The result so far.** In the sample, 9 of 24 rows are held at the first load. Five answers settle them all, and the final report accounts for every row.
