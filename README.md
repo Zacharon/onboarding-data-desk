@@ -2,11 +2,50 @@
 
 When a hospital moves its equipment list into a new system, the spreadsheet has mistakes in it. An importer that guesses puts the wrong date or price in the new system, and nobody notices. This one stops at each unclear row and asks a person. It knows two kinds of business, hospitals and vehicle fleets, and it can send the clean records to Atlas CMMS.
 
-Download the [five-question walkthrough](docs/review-sample.html) using GitHub’s **Download raw file** button, then open it in a browser. Start with the bed and the fire door that share a tag. This illustrated practice run works offline without Python or an upload. To run the actual importer, [try the full sample](#try-it-in-five-minutes).
+## Five questions from a sample import
+
+A bed and a fire door share an asset tag. A work order for a broken caster points to that tag. Which record gets the repair?
+
+Open each question to see what the fictional hospital confirmed. The first import loaded 15 of 24 rows. Six rows needed a decision and three work orders had to wait for their equipment records.
+
+<details>
+<summary>1. Which item keeps tag 000049?</summary>
+
+The hospital confirms that Bed E21 owns the tag. Exclude the duplicate Fire Door D9 and record why. Work order CH2009 now points to the bed, regardless of which row came first.
+
+</details>
+
+<details>
+<summary>2. What did the hospital pay for Autoclave F1?</summary>
+
+The sheet says `$48k`. The buyer confirms **$48,000.00**. The importer can now load the autoclave and its annual maintenance order, CH2010.
+
+</details>
+
+<details>
+<summary>3. Which day in June 2015 was Ventilator A2 installed?</summary>
+
+The invoice gives **June 10, 2015**. Save `2015-06-10` and link the alarm repair, CH2004.
+
+</details>
+
+<details>
+<summary>4. When did work order CH2008 open?</summary>
+
+The sheet says February 30. The hospital confirms **February 28, 2026**. Save the correction and keep the original value in the review history.
+
+</details>
+
+<details>
+<summary>5. Do tags 50 and 000050 refer to the same item?</summary>
+
+For work order CH2007, yes. The spreadsheet dropped the leading zeros. The hospital confirms the order belongs to Infusion Pump A19, tag `000050`.
+
+</details>
+
+**After review, 23 rows loaded, one was excluded and none were left waiting.** [Run the importer](#try-it-in-five-minutes) to reproduce the result. For an offline walkthrough, [open the HTML file](docs/review-sample.html), choose **Download raw file** and open it in a browser.
 
 ![The Held rows page. Two rows share tag 000049, and a purchase cost is written as $48k. Each has a place for a decision, a value and a reason.](docs/held-rows.png)
-
-**The result so far.** In the sample, 9 of 24 rows are held at the first load. Five answers settle them all, and the final report accounts for every row.
 
 In [a failure test](evals/CHAOS.md), 20,070 made-up rows went to a stand-in vendor API that failed at random, while the worker was killed 31 times. No record was duplicated, missing or silently changed. 40% of the rows were held for a person.
 
