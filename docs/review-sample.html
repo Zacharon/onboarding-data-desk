@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Review five questions from a sample equipment import. See how nine held rows turn into eight loaded records and one documented exclusion.">
+<title>One tag, two assets | Onboarding Data Desk</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#122e2c;--green:#00644b;--line:#c5d3cc;--muted:#47645b}
+body{margin:0;background:#f8f9f5;color:var(--ink);font:16px/1.48 system-ui,sans-serif}
+main{width:min(100% - 36px,710px);margin:0 auto 3rem}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{padding:18px 0;border-bottom:1px solid var(--line);font-weight:700;letter-spacing:-.03em}
+header svg{width:27px;height:27px;vertical-align:middle;margin-right:6px}
+header a,small{font-size:14px}
+a,button{color:var(--green);text-underline-offset:4px}
+h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.04;letter-spacing:-.04em;margin:.3em 0}
+h1{font-size:clamp(2.35rem,6vw,3.75rem);max-width:19ch}
+h2{font-size:2rem}
+p{margin:0 0 1em}
+.kicker{font:700 .76rem/1.5 ui-monospace,monospace;color:var(--green);letter-spacing:.065em;margin:28px 0 9px}
+.lead{max-width:61ch;color:var(--muted);font-size:1.05rem}
+.counts{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:22px 0;padding:14px 0;color:var(--muted);font-size:.87rem}
+.counts b{display:block;color:var(--ink);font:500 1.9rem/1.15 ui-monospace,monospace}
+.counts div+div{padding-left:16%;border-left:1px solid var(--line)}
+.counts div:last-child b{color:#954709}
+.row{flex-wrap:wrap;margin:26px 0 10px}
+.row span{font-size:.89rem;color:var(--muted)}
+details{background:white;border:1px solid var(--line);border-bottom:0}
+details:last-of-type{border-bottom:1px solid var(--line)}
+summary{display:grid;grid-template-columns:1.9em 1fr auto;gap:.5em;align-items:center;padding:18px 14px;cursor:pointer;font-weight:650;line-height:1.3;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-size:1.45em;font-weight:400;color:var(--green)}
+details[open] summary:after{content:"−"}
+summary small{display:block;font-weight:400;margin-top:5px;color:var(--muted)}
+.num{font: .92em ui-monospace,monospace;color:var(--muted)}
+.seen .num{color:var(--green);font-weight:bold}
+.seen .num:after{content:" ✓"}
+.case{padding:0 16px 18px 51px}
+.case p{margin:0;padding:11px 13px;background:#eff6f1;border-left:3px solid var(--green)}
+.case .result{background:#fff;border:none;padding:9px 0 0}
+.result strong{color:var(--green)}
+button{border:0;background:transparent;font:inherit;text-decoration:underline;padding:10px 0;cursor:pointer;font-size:.9rem}
+:focus-visible{outline:3px solid #0367b7;outline-offset:2px}
+#report{margin:24px 0 16px;background:var(--ink);color:#fff;padding:22px}
+#report .kicker{color:#a8dec7;margin-top:0}
+#report h2{margin:6px 0 12px}
+#report p:last-child{margin-bottom:0}
+footer{border-top:1px solid var(--line);margin-top:1.4rem;padding-top:20px}
+footer a{display:inline-block;padding:9px 0}
+@media(max-width:440px){.case{padding-left:14px}header{font-size:15px}.counts{font-size:.8rem}.counts div+div{padding-left:12%}header a{font-size:13px}.row{margin-top:18px}}
+</style>
+<main>
+<header><div><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="5" fill="#00644b"/><path d="M7 8h18M7 15h9M7 22h5M17 21l3 3 6-9" stroke="white" stroke-width="2.2" fill="none"/></svg>Onboarding Data Desk</div><a href="https://github.com/Zacharon/onboarding-data-desk">Source</a></header>
+<p class="kicker">CEDAR HOLLOW HOSPITAL &nbsp; / &nbsp; FICTIONAL DATA</p>
+<h1>A bed and a fire door share one asset tag.</h1>
+<p class="lead">Which one needs a new caster? The work order identifies the asset by tag 000049. Here’s what the import held back for a human to check.</p>
+<div class="counts" aria-label="First import">
+<div><b>24</b>Source rows</div><div><b>15</b>Loaded</div><div><b>9</b>Held for review</div>
+</div>
+<div class="row"><strong>Open each customer answer</strong><span id="progress" role="status"></span></div>
+<details>
+<summary><span class="num">01</span><span>Who owns tag 000049?<small>Bed E21 and Fire Door D9</small></span></summary>
+<div class="case"><p>“The bed is right. The fire door was entered by mistake.”</p><p class="result"><strong>Keep the bed.</strong> Record why the door was excluded. Now work order CH2009 for the broken caster points to the right asset.</p></div>
+</details>
+<details>
+<summary><span class="num">02</span><span>What does $48k mean?<small>Autoclave F1 · Purchase price</small></span></summary>
+<div class="case"><p>“We paid forty-eight thousand dollars.”</p><p class="result"><strong>Store 48000.00.</strong> The value can now be added to the equipment total. Its annual maintenance order can follow it into the new system.</p></div>
+</details>
+<details>
+<summary><span class="num">03</span><span>Which day in June 2015?<small>Ventilator A2 · Installation date</small></span></summary>
+<div class="case"><p>“The invoice says June 10, 2015.”</p><p class="result"><strong>Store 2015-06-10.</strong> The original month was too vague for the destination date field. The related alarm repair can now be linked.</p></div>
+</details>
+<details>
+<summary><span class="num">04</span><span>February 30 doesn’t exist.<small>Work order CH2008 · Date opened</small></span></summary>
+<div class="case"><p>“The job opened on February 28, 2026.”</p><p class="result"><strong>Store 2026-02-28.</strong> Preserve the customer’s correction alongside the original date.</p></div>
+</details>
+<details>
+<summary><span class="num">05</span><span>Is 50 the same as 000050?<small>Work order CH2007 · Equipment tag</small></span></summary>
+<div class="case"><p>“Yes, the spreadsheet dropped the leading zeros.”</p><p class="result"><strong>Link to 000050.</strong> The alarm repair belongs to infusion pump A19. Treat its tag as an identifier.</p></div>
+</details>
+<div class="row"><small>Answers from a practice run. Nothing is uploaded.</small><button id="again" hidden>Start over</button></div>
+<section id="report">
+<p class="kicker">AFTER THE SECOND LOAD</p>
+<h2>23 loaded, 1 excluded, 0 waiting.</h2>
+<p>All 24 rows accounted for. The five answers also cleared three work orders that depended on equipment records.</p>
+<p>11 pieces of equipment · $375,625.00<br>12 work orders · $3,825.60</p>
+</section>
+<footer>
+<p><strong>Moving a customer into new software?</strong> I’ll agree on the import format with you, clean the spreadsheet and return a list of what happened to every row. $500 per customer.</p>
+<p><a href="https://offers.creationsbyhatch.com/spreadsheets/">Ask Zach about a file →</a><br><small>Describe the file without including any personal or customer data.</small></p>
+<a href="https://github.com/Zacharon/onboarding-data-desk/blob/main/FIVE_MINUTE_TEST.md">Reproduce the sample in the full app</a>
+</footer>
+</main>
+<script>
+const rows = Array.from(document.querySelectorAll("details"));
+const report = document.getElementById("report");
+const progress = document.getElementById("progress");
+const again = document.getElementById("again");
+function count() {
+  const seen = rows.filter(row => row.classList.contains("seen")).length;
+  report.hidden = seen !== rows.length;
+  progress.textContent = seen + " of " + rows.length + " reviewed" + (report.hidden ? "" : ". Results below.");
+  again.hidden = seen === 0;
+}
+for (const row of rows) {
+  row.addEventListener("toggle", () => {
+    if (row.open) row.classList.add("seen");
+    count();
+  });
+}
+again.addEventListener("click", () => {
+  for (const row of rows) {
+    row.open = false;
+    row.classList.remove("seen");
+  }
+  count();
+  rows[0].querySelector("summary").focus();
+});
+count();
+</script>
+</html>

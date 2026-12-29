@@ -42,6 +42,19 @@ button{cursor:pointer;font-weight:600}button.main{background:var(--act);border-c
 form.row,.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}label{display:block;font-size:.875rem;font-weight:600}label>*{display:block;font-weight:400;font-size:1rem;margin-top:3px}
 .note{border-left:4px solid var(--look);background:var(--lookS);padding:10px 14px;margin:12px 0}.err{border-color:var(--stop);background:var(--stopS)}.big{font-size:1.5rem;font-weight:700;margin:0}
 .ticks{flex-basis:100%}label.tick{display:flex;gap:8px;align-items:start;padding:5px 0}label.tick>*{margin:0}label.tick input{min-height:0;margin-top:5px}
+.field-label{display:none}
+@media(max-width:760px){
+  .mapping,.mapping tbody,.mapping tr,.mapping td{display:block}
+  .mapping thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .mapping tr+tr{border-top:1px solid var(--line);margin-top:16px;padding-top:12px}
+  .mapping td{border:0;padding:4px 0;overflow-wrap:anywhere}
+  .mapping select{width:100%;min-height:44px}
+  .mapping .field-label{display:block;font-size:.875rem;font-weight:600;color:var(--soft);margin-bottom:3px}
+  .mapping td:first-child b{font-size:1.1rem}
+  .mapping .tag{white-space:normal}
+  .mapping td:last-child br{display:none}
+  .mapping td:last-child small{margin-left:6px}
+}
 details summary{cursor:pointer;padding:4px 0}pre{font:.85rem/1.45 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--ground);padding:10px}.sent td:last-child{min-width:18rem}@media print{header,form{display:none}body{background:#fff}section{break-inside:avoid}}
 """
 CODES = {"missing": "Required cell is blank", "ambiguous_date": "Date can be read two ways", "partial_date": "Date has no day", "bad_date": "Not a real date",
@@ -372,13 +385,21 @@ class App:
                          + (f"<label style='margin-top:6px'><span><input type=checkbox name='serial:{k}' value=yes {'checked' if x['excel_serial'] else ''} style='min-height:0'> Read spreadsheet day numbers as dates</span></label>"))
             for word, v in b["values"].get(k, {}).items():
                 extra += f"<label style='margin-top:6px'>“{e(word)}” means<select name='val:{k}:{e(word)}'>{options([('', 'Hold these rows')] + [(a, nice(a)) for a in s['values']], v)}</select></label>"
-            rows.append(f"<tr><td><b>{nice(k)}</b>{' (required)' if s.get('required') else ''}<br><small>{e(s['about'])}</small>"
-                        f"<td><select name='col:{k}' aria-label='Column for {nice(k)}'>{options([('', 'Leave empty')] + [(c2, c2) for c2 in cols], c)}</select>{extra}<td>{show(c) if c else ''}<td>{mark}<br><small>{e(why)}</small>")
+            examples = show(c) if c else ""
+            rows.append(
+                f"<tr role=row><td role=cell><b>{nice(k)}</b>{' (required)' if s.get('required') else ''}<br><small>{e(s['about'])}</small>"
+                f"<td role=cell><span class=field-label aria-hidden=true>Customer’s column</span>"
+                f"<select name='col:{k}' aria-label='Column for {nice(k)}'>{options([('', 'Leave empty')] + [(c2, c2) for c2 in cols], c)}</select>{extra}"
+                f"<td role=cell><span class=field-label aria-hidden=true>Examples</span>{examples or '<small>No sample values</small>'}"
+                f"<td role=cell>{mark}<br><small>{e(why)}</small>")
         unused = [c for c in cols if c not in b["columns"].values()]
         notes = "".join(f"<p class=note>{e(say(n))}.</p>" for n in b["notes"])
         done = f"<p>{tag('ok', 'Approved by ' + m['approved_by'])} Saving a change means approving again.</p>" if m["approved_by"] else ""
         return self.shell(f"{nice(ent)} columns", f"<h1>{nice(ent)} columns</h1><p class=soft>Match each field in the new system to a column in {e(f['name'])}. The ones to check come first.</p>{flash}{done}{notes}"
-                          f"{self.form_open(f'{base}/map/{ent}/save')}<input type=hidden name=seen value={m['digest']}><section class=wide><table><tr><th>New system<th>Customer’s column<th>Examples<th>Suggestion{''.join(rows)}</table></section>"
+                          f"{self.form_open(f'{base}/map/{ent}/save')}<input type=hidden name=seen value={m['digest']}><section class=wide><table class=mapping role=table aria-label='Column matches'>"
+                          "<thead role=rowgroup><tr role=row><th role=columnheader scope=col>New system<th role=columnheader scope=col>Customer’s column"
+                          "<th role=columnheader scope=col>Examples<th role=columnheader scope=col>Suggestion</thead>"
+                          f"<tbody role=rowgroup>{''.join(rows)}</tbody></table></section>"
                           f"<section><h2>Columns that won’t be moved</h2><p>{', '.join(f'<code>{e(c)}</code>' for c in unused) or 'None. Every column is used.'}</p></section>"
                           "<div class=row><button class=main name=do value=approve>Approve these columns</button><button name=do value=save>Save without approving</button></div></form>", p["name"])
 
